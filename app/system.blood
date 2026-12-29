@@ -86,6 +86,18 @@ pub fn display_gone(host: u64, title: str) -> bool needs { ui.WindowHost } {
     std.os.target() is .Linux && host != 0 && ui.WindowHost.set_title(host, title) == 0
 }
 
+/// Says on the desktop that no window could be opened, as nobody sees the terminal after a start from the menu.
+/// `dir` is the program's folder. Without `notify-send` nothing happens.
+pub fn tell_desktop(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .Linux) { return }
+    let help = if there("$dir/LIESMICH.txt") { " Hilfe steht in $dir/LIESMICH.txt" } else { "" }
+    let cmd = std.sys.command("notify-send")
+    for a in ["-a", "Ichr", "-u", "critical", "Ichr kann kein Fenster öffnen", "Meist fehlt der Vulkan-Treiber.$help"] { let w = a.clone(); std.sys.arg(mut cmd, w) }
+    // A desktop without notifications may never answer.
+    cmd.timeout_ns = 3_000_000_000
+    let _ = try { let _ = std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
 /// Whether process `pid` still runs.
 pub fn runs(pid: u64) -> bool needs { std.sys.Process } {
     try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { .. } => false }

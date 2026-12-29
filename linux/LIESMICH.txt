@@ -10,6 +10,8 @@ Entfernen: ./installieren.sh --entfernen
 Gebraucht werden glibc ab 2.38 und ein Vulkan-Treiber.
 Das passt zu Ubuntu ab 24.04, Debian ab 13, Fedora ab 39 und Arch.
 
+Findet installieren.sh Vulkan oder den Treiber nicht, warnt es und richtet Ichr trotzdem ein.
+
 Fehlt ein Paket:
   Ubuntu, Debian: sudo apt install mesa-vulkan-drivers libvulkan1 libwayland-client0 libxcb1 libxcb-randr0 libxkbcommon0 libfreetype6 libharfbuzz0b libfontconfig1 libdbus-1-3 fonts-dejavu-core
   Arch: sudo pacman -S --needed wayland libxcb libxkbcommon freetype2 harfbuzz fontconfig dbus vulkan-icd-loader ttf-dejavu

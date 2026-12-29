@@ -43,7 +43,7 @@ pub fn main() -> u8 {
             if s.quit || s.lost { break }
             host = r.window_handle(WIN)
             if !opened {
-                if host == 0 { std.sys.Stdio.eprintln("Kein Fenster möglich: Grafiktreiber und wgpu-native prüfen."); k.close(mut s); return 2u8 }
+                if host == 0 { std.sys.Stdio.eprintln("Kein Fenster möglich: Grafiktreiber und wgpu-native prüfen."); tell_desktop(dir); k.close(mut s); return 2u8 }
                 opened = true
                 let _ = r.send(mut s, WIN, .Start, { mut s, move m, mut c => on(mut s, move m, host, mut c) })
             }

@@ -30,6 +30,35 @@ if [ -n "$missing" ]; then
   echo "Welche Pakete du brauchst, steht in LIESMICH.txt." >&2
   exit 1
 fi
+
+# Vulkan wird erst beim Start geladen, deshalb sieht ldd es nicht.
+vulkan_loader() {
+  # Unter Debian liegt ldconfig in /usr/sbin, das Benutzer oft nicht im PATH haben. Die 32 Bit Fassung hilft nicht.
+  if PATH="$PATH:/usr/sbin:/sbin" ldconfig -p 2>/dev/null | grep -q 'libvulkan\.so\.1 .*x86-64'; then return 0; fi
+  old_ifs=$IFS; IFS=:
+  for dir in ${LD_LIBRARY_PATH:-}; do
+    if [ -n "$dir" ] && [ -e "$dir/libvulkan.so.1" ]; then IFS=$old_ifs; return 0; fi
+  done
+  IFS=$old_ifs
+  return 1
+}
+vulkan_driver() {
+  # Sind diese Variablen gesetzt, sucht Vulkan nur dort. Die erste gilt vor der zweiten.
+  places=${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d:/etc/vulkan/icd.d:/usr/local/share/vulkan/icd.d}}
+  old_ifs=$IFS; IFS=:
+  for place in $places; do
+    for file in "$place" "$place"/*.json; do
+      case "$file" in *.i[36]86.json) continue ;; esac
+      if [ -f "$file" ]; then IFS=$old_ifs; return 0; fi
+    done
+  done
+  IFS=$old_ifs
+  return 1
+}
+vulkan=
+vulkan_loader || vulkan="libvulkan.so.1"
+vulkan_driver || vulkan="${vulkan:+$vulkan und }ein Vulkan-Treiber"
+
 mkdir -p "$HOME/.local/lib" "$HOME/.local/bin" "$share/applications" "$share/icons/hicolor/scalable/apps"
 new=$(mktemp -d "$HOME/.local/lib/ichr.XXXXXX")
 trap 'rm -rf "$new"' EXIT
@@ -48,3 +77,9 @@ case ":$PATH:" in
   *":$HOME/.local/bin:"*) echo "Im Terminal: ichr ORDNER" ;;
   *) echo "Im Terminal: ~/.local/bin/ichr ORDNER" ;;
 esac
+if [ -n "$vulkan" ]; then
+  echo >&2
+  echo "ACHTUNG: Nicht gefunden: $vulkan." >&2
+  echo "Ohne Vulkan öffnet Ichr kein Fenster. Welche Pakete du brauchst, steht in LIESMICH.txt." >&2
+  echo "Liegt der Treiber bei dir an anderer Stelle, kannst du das übergehen." >&2
+fi
