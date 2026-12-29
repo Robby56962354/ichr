@@ -1,0 +1,33 @@
+# Baut Ichr aus dem Quellcode und packt es: cd arch && makepkg -si
+# Braucht Blood unter ~/.blood oder im PATH. build.sh lädt wgpu-native und prüft die Prüfsumme.
+# Liegt nicht im Hauptordner, weil makepkg dort pkg/ löschen würde.
+pkgname=ichr
+pkgver=0.4.1
+pkgrel=1
+pkgdesc="Editor für Blood mit Terminal, selbst in Blood geschrieben"
+arch=(x86_64)
+license=(MIT OFL-1.1 Unicode-3.0)
+depends=(glibc wayland libxkbcommon libxcb harfbuzz fontconfig freetype2 dbus vulkan-icd-loader vulkan-driver ttf-font)
+optdepends=("git: Änderungen am Rand und im Dateibaum")
+makedepends=(clang lld curl unzip)
+options=(!strip !debug)
+build() {
+  cd "$startdir/.."
+  ./build.sh
+}
+package() {
+  cd "$startdir/.."
+  local d="$pkgdir/usr/lib/ichr"
+  install -Dm755 ichr "$d/ichr"
+  install -Dm755 .deps/lib/libwgpu_native.so "$d/.deps/lib/libwgpu_native.so"
+  install -Dm644 -t "$d/fonts" fonts/*.ttf
+  install -Dm644 data/std.txt "$d/data/std.txt"
+  install -d "$pkgdir/usr/bin"
+  ln -s ../lib/ichr/ichr "$pkgdir/usr/bin/ichr"
+  install -Dm644 arch/ichr.desktop "$pkgdir/usr/share/applications/ichr.desktop"
+  install -Dm644 arch/ichr.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/ichr.svg"
+  local l="$pkgdir/usr/share/licenses/ichr"
+  install -Dm644 -t "$l" LICENSE THIRD_PARTY_NOTICES.md
+  install -Dm644 -t "$l/licenses" licenses/*
+  install -Dm644 -t "$l/fonts" fonts/OFL.txt fonts/octicons-LICENSE.txt
+}

@@ -1,0 +1,770 @@
+/// One open file: its text, undo history, selection and scroll position. No I/O, no UI.
+namespace ichr
+
+const TAB: u64 = 4
+
+/// How an edit joins the undo history: `Type` and `Erase` runs undo together.
+@derive(Copy, Eq) pub enum EditKind { Type, Erase, Block }
+
+@derive(Copy, Eq, Show)
+pub enum Motion { Left, Right, WordLeft, WordRight, Up, Down, PageUp, PageDown, Home, End, Top, Bottom }
+
+pub struct Buffer {
+    path: str
+    name: str
+    lang: str
+    doc: ui.doc.Document
+    saved: str
+    dirty: bool = false
+    crlf: bool = false
+    /// Byte offset of each line's first byte.
+    starts: Vec<u64>
+    /// Highlighter state at the start of each line, valid for as many lines as it holds.
+    lex: Vec<syntax.Lexer>
+    anchor: u64 = 0
+    caret: u64 = 0
+    goal: Option<u64> = .None
+    top: u64 = 0
+    left: u64 = 0
+    group: u64 = 0
+    last: EditKind = .Block
+    joinable: bool = false
+    undo_groups: Vec<u64> = []
+    redo_groups: Vec<u64> = []
+    /// Further cursors as (anchor, caret); the main one is `anchor` and `caret`.
+    more: Vec<(u64, u64)> = []
+    /// The committed text, when the file is under Git, and how each line differs from it.
+    base: Option<str> = .None
+    marks: Vec<Mark> = []
+    marked: Option<u64> = .None
+    /// When the file last changed on disk, as far as this editor knows.
+    stamp: i64 = 0
+    /// Another program changed the file while this text has unsaved changes.
+    clash: bool = false
+}
+
+/// How a line differs from the last commit; `Cut` means lines are missing above it.
+@derive(Copy, Eq, Show) pub enum Mark { Same, Added, Changed, Cut }
+
+pub fn base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != 47u8 { i -= 1 }
+    path[i..path.len()].clone()
+}
+
+pub fn lang_of(name: str) -> str {
+    let i = name.len()
+    while i > 0 && name.byte(i - 1) != 46u8 { i -= 1 }
+    if i == 0 { return "text" }
+    let ext = name[i..name.len()]
+    if ext == "md" || ext == "txt" || ext == "lock" { "text" } else { ext.clone() }
+}
+
+pub fn Buffer.new(path: str, move text: str) -> Buffer {
+    let name = if path.is_empty() { "untitled.blood" } else { base_name(path) }
+    let lang = lang_of(name)
+    let b = Buffer {
+        path: path.clone(), name, lang
+        crlf: text.contains("\r\n")
+        saved: text.clone()
+        doc: ui.doc.Document.new(move text, ui.doc.HistoryLimit { edits: 20_000, bytes: 33_554_432 })
+        starts: [], lex: []
+    }
+    b.reindex(0)
+    b
+}
+
+pub fn Buffer.len(b: Buffer) -> u64 { b.doc.len() }
+pub fn Buffer.lines(b: Buffer) -> u64 { b.starts.len() }
+
+/// Rebuilds line starts from the line holding byte `from`; everything before it is unchanged.
+fn Buffer.reindex(mut b: Buffer, from: u64) {
+    let keep = if b.starts.is_empty() { 0 } else { b.line_of(from) + 1 }
+    b.starts.truncate(keep)
+    if b.starts.is_empty() { b.starts.push(0) }
+    let i = b.starts[b.starts.len() - 1]
+    let bytes: [u8] = b.doc.text()
+    let n = bytes.len()
+    while i < n {
+        if bytes[i] == 10u8 { b.starts.push(i + 1) }
+        i += 1
+    }
+    if b.lex.len() > keep { b.lex.truncate(keep) }
+}
+
+/// Fills in highlighter states so that lines up to `upto` can be drawn.
+pub fn Buffer.highlight(mut b: Buffer, upto: u64) {
+    if b.lex.is_empty() { b.lex.push(syntax.start(b.lang)) }
+    let spans: Vec<syntax.Span> = []
+    while b.lex.len() <= upto && b.lex.len() < b.lines() {
+        let i = b.lex.len() - 1
+        let lx = b.lex[i]
+        syntax.lex_line(mut lx, b.line(i), mut spans)
+        b.lex.push(lx)
+    }
+}
+
+pub fn Buffer.line_start(b: Buffer, i: u64) -> u64 { b.starts[i] }
+
+/// End of line `i`'s text, before its line break.
+pub fn Buffer.line_end(b: Buffer, i: u64) -> u64 {
+    if i + 1 >= b.lines() { return b.len() }
+    let e = b.starts[i + 1] - 1
+    if e > b.starts[i] && b.doc.text().byte(e - 1) == 13u8 { e - 1 } else { e }
+}
+
+pub fn Buffer.line(b: Buffer, i: u64) -> view str { b.doc.text()[b.line_start(i)..b.line_end(i)] }
+
+pub fn Buffer.line_of(b: Buffer, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = b.starts.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if b.starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Screen column of byte `at` in `line`: tabs reach the next stop, other characters take one cell.
+pub fn col_in(line: str, at: u64) -> u64 {
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < at && i < line.len() {
+        let c = line.byte(i)
+        if c == 9u8 { col = (col / TAB + 1) * TAB } else if (c & 0xC0u8) != 0x80u8 { col += 1 }
+        i += 1
+    }
+    col
+}
+
+/// Byte in `line` at or just before screen column `want`.
+pub fn byte_at_col(line: str, want: u64) -> u64 {
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        let next = if c == 9u8 { (col / TAB + 1) * TAB } else { col + 1 }
+        if next > want { return i }
+        col = next
+        i += 1
+        while i < line.len() && (line.byte(i) & 0xC0u8) == 0x80u8 { i += 1 }
+    }
+    i
+}
+
+pub fn Buffer.pos(b: Buffer, at: u64) -> (u64, u64) {
+    let l = b.line_of(at)
+    (l, col_in(b.line(l), at - b.line_start(l)))
+}
+
+pub fn Buffer.at(b: Buffer, line: u64, col: u64) -> u64 {
+    if line >= b.lines() { return b.len() }
+    b.line_start(line) + byte_at_col(b.line(line), col)
+}
+
+pub fn Buffer.sel(b: Buffer) -> (u64, u64) {
+    if b.anchor < b.caret { (b.anchor, b.caret) } else { (b.caret, b.anchor) }
+}
+pub fn Buffer.has_sel(b: Buffer) -> bool { b.anchor != b.caret }
+pub fn Buffer.sel_text(b: Buffer) -> str {
+    let (lo, hi) = b.sel()
+    b.doc.text()[lo..hi].clone()
+}
+
+/// Puts the caret at `at`; without `extend` the selection collapses there.
+pub fn Buffer.place(mut b: Buffer, at: u64, extend: bool) {
+    let p = ui.doc.boundary(b.doc.text(), at, .Before)
+    b.caret = p
+    if !extend { b.anchor = p }
+    b.goal = .None
+    b.joinable = false
+}
+
+fn Buffer.refresh_dirty(mut b: Buffer) { b.dirty = b.doc.len() != b.saved.len() || b.doc.text() != b.saved }
+
+pub fn Buffer.mark_saved(mut b: Buffer) {
+    b.saved = b.doc.to_str()
+    b.dirty = false
+    b.joinable = false
+}
+
+/// The one way text changes. Leaves the caret after the inserted text.
+pub fn Buffer.replace(mut b: Buffer, lo: u64, hi: u64, text: str, kind: EditKind) -> bool {
+    let sel = ui.doc.Selection { anchor: lo, caret: hi }
+    let rev = b.doc.rev()
+    let .Some(d) = b.doc.apply(rev, .Replace { selection: sel, text: text.clone() }) else { return false }
+    if !(b.joinable && b.last == kind && !(kind is .Block)) { b.group += 1 }
+    b.undo_groups.push(b.group)
+    b.redo_groups.clear()
+    b.last = kind
+    b.reindex(d.at)
+    let at = d.at + d.inserted_len
+    b.place(at, false)
+    b.joinable = !text.contains("\n")
+    b.refresh_dirty()
+    true
+}
+
+fn pop_group(mut v: Vec<u64>) -> Option<u64> {
+    if v.is_empty() { return .None }
+    let g = v[v.len() - 1]
+    v.truncate(v.len() - 1)
+    .Some(g)
+}
+
+fn Buffer.step(mut b: Buffer, back: bool) -> bool {
+    b.more.clear()
+    let first: Option<u64> = .None
+    loop {
+        let from = if back { b.undo_groups.len() } else { b.redo_groups.len() }
+        if from == 0 { break }
+        let g = if back { b.undo_groups[from - 1] } else { b.redo_groups[from - 1] }
+        if first is .Some(f) && f != g { break }
+        let rev = b.doc.rev()
+        let edit: ui.doc.Edit = if back { .Undo } else { .Redo }
+        let .Some(d) = b.doc.apply(rev, edit) else {
+            // The document dropped its oldest edits, so these groups have nothing left to undo.
+            if back { b.undo_groups.clear() } else { b.redo_groups.clear() }
+            break
+        }
+        if back { let _ = pop_group(mut b.undo_groups); b.redo_groups.push(g) }
+        else { let _ = pop_group(mut b.redo_groups); b.undo_groups.push(g) }
+        first = .Some(g)
+        b.reindex(d.at)
+        b.place(d.at + d.inserted_len, false)
+    }
+    b.refresh_dirty()
+    first is .Some(_)
+}
+pub fn Buffer.undo(mut b: Buffer) -> bool { b.step(true) }
+pub fn Buffer.redo(mut b: Buffer) -> bool { b.step(false) }
+
+fn closer(c: u8) -> Option<str> {
+    match c { 40u8 => .Some(")"), 91u8 => .Some("]"), 123u8 => .Some("}"), 34u8 => .Some("\""), _ => .None }
+}
+
+/// Typed text: wraps a selection in brackets, closes pairs and steps over a closing one.
+pub fn Buffer.type_text(mut b: Buffer, text: str) {
+    let (lo, hi) = b.sel()
+    if text.len() == 1 {
+        let c = text.byte(0)
+        let next: u8 = if hi < b.len() { b.doc.text().byte(hi) } else { 10u8 }
+        let shuts = c == 41u8 || c == 93u8 || c == 125u8 || c == 34u8
+        if lo == hi && shuts && next == c { b.place(hi + 1, false); return }
+        if closer(c) is .Some(shut) {
+            if lo != hi {
+                let inner = b.sel_text()
+                let _ = b.replace(lo, hi, "$text$inner$shut", .Block)
+                b.anchor = lo + 1
+                b.caret = hi + 1
+                return
+            }
+            let open_space = next == 10u8 || next == 13u8 || next == 32u8 || next == 41u8 || next == 93u8 || next == 125u8 || next == 44u8
+            let prev: u8 = if lo > 0 { b.doc.text().byte(lo - 1) } else { 32u8 }
+            if open_space && !(c == 34u8 && (is_word(prev) || prev == 34u8)) {
+                let _ = b.replace(lo, hi, "$text$shut", .Block)
+                b.place(lo + 1, false)
+                return
+            }
+        }
+    }
+    // A new word starts a new undo step.
+    if text == " " { b.joinable = false }
+    let _ = b.replace(lo, hi, text, .Type)
+}
+
+fn indent_len(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1 }
+    i
+}
+
+pub fn Buffer.newline(mut b: Buffer) {
+    let (lo, hi) = b.sel()
+    let l = b.line_of(lo)
+    let start = b.line_start(l)
+    let ind = std.num.min(indent_len(b.line(l)), lo - start)
+    let pad = b.doc.text()[start..start + ind].clone()
+    let prev: u8 = if lo > start { b.doc.text().byte(lo - 1) } else { 0u8 }
+    let next: u8 = if hi < b.len() { b.doc.text().byte(hi) } else { 0u8 }
+    let opens = prev == 123u8 || prev == 40u8 || prev == 91u8
+    let shuts = next == 125u8 || next == 41u8 || next == 93u8
+    let nl = if b.crlf { "\r\n" } else { "\n" }
+    let head = if opens { "$nl$pad    " } else { "$nl$pad" }
+    let tail = if opens && shuts { "$nl$pad" } else { "" }
+    let _ = b.replace(lo, hi, "$head$tail", .Block)
+    b.place(lo + head.len(), false)
+}
+
+pub fn Buffer.backspace(mut b: Buffer, word: bool) {
+    let (lo, hi) = b.sel()
+    if lo != hi { let _ = b.replace(lo, hi, "", .Block); return }
+    if lo == 0 { return }
+    if word { let from = b.word_left(lo); let _ = b.replace(from, lo, "", .Block); return }
+    let l = b.line_of(lo)
+    let start = b.line_start(l)
+    let into = lo - start
+    // Inside the indentation, one press removes one level.
+    if into > 0 && into % TAB == 0 && b.doc.text()[start..lo] == std.text.repeat(" ", into) {
+        let _ = b.replace(lo - TAB, lo, "", .Block)
+        return
+    }
+    let prev = b.doc.text().byte(lo - 1)
+    let pair = if lo < b.len() && closer(prev) is .Some(shut) { shut.byte(0) == b.doc.text().byte(lo) } else { false }
+    let from = std.text.prev_grapheme(b.doc.text(), lo)
+    let to = if pair { lo + 1 } else { lo }
+    let _ = b.replace(from, to, "", if pair { .Block } else { .Erase })
+}
+
+pub fn Buffer.delete(mut b: Buffer, word: bool) {
+    let (lo, hi) = b.sel()
+    if lo != hi { let _ = b.replace(lo, hi, "", .Block); return }
+    if lo >= b.len() { return }
+    let to = if word { b.word_right(lo) } else { std.text.next_grapheme(b.doc.text(), lo) }
+    let _ = b.replace(lo, to, "", .Block)
+}
+
+pub fn is_word(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c >= 128u8
+}
+
+fn Buffer.word_left(b: Buffer, from: u64) -> u64 {
+    let t: [u8] = b.doc.text()
+    let i = from
+    while i > 0 && (t[i - 1] == 32u8 || t[i - 1] == 9u8 || t[i - 1] == 10u8 || t[i - 1] == 13u8) { i -= 1 }
+    if i == 0 { return 0 }
+    let w = is_word(t[i - 1])
+    while i > 0 && t[i - 1] > 32u8 && is_word(t[i - 1]) == w { i -= 1 }
+    i
+}
+
+fn Buffer.word_right(b: Buffer, from: u64) -> u64 {
+    let t: [u8] = b.doc.text()
+    let n = t.len()
+    let i = from
+    while i < n && (t[i] == 32u8 || t[i] == 9u8 || t[i] == 10u8 || t[i] == 13u8) { i += 1 }
+    if i == n { return n }
+    let w = is_word(t[i])
+    while i < n && t[i] > 32u8 && is_word(t[i]) == w { i += 1 }
+    i
+}
+
+pub fn Buffer.select_word(mut b: Buffer, at: u64) {
+    let t: [u8] = b.doc.text()
+    let lo = at
+    let hi = at
+    while lo > 0 && is_word(t[lo - 1]) { lo -= 1 }
+    while hi < t.len() && is_word(t[hi]) { hi += 1 }
+    b.anchor = lo
+    b.caret = hi
+}
+
+pub fn Buffer.select_lines(mut b: Buffer, line: u64) {
+    b.anchor = b.line_start(line)
+    b.caret = if line + 1 < b.lines() { b.line_start(line + 1) } else { b.len() }
+}
+
+pub fn Buffer.go(mut b: Buffer, m: Motion, extend: bool, page: u64) {
+    let (lo, hi) = b.sel()
+    let (l, col) = b.pos(b.caret)
+    let want = b.goal ?? col
+    let vertical = m is .Up | .Down | .PageUp | .PageDown
+    let to: u64 = match m {
+        .Left => if lo != hi && !extend { lo } else if b.caret > 0 { std.text.prev_grapheme(b.doc.text(), b.caret) } else { 0 }
+        .Right => if lo != hi && !extend { hi } else if b.caret < b.len() { std.text.next_grapheme(b.doc.text(), b.caret) } else { b.len() }
+        .WordLeft => b.word_left(b.caret)
+        .WordRight => b.word_right(b.caret)
+        .Up => if l == 0 { 0 } else { b.at(l - 1, want) }
+        .Down => if l + 1 >= b.lines() { b.len() } else { b.at(l + 1, want) }
+        .PageUp => b.at(if l > page { l - page } else { 0 }, want)
+        .PageDown => b.at(std.num.min(l + page, b.lines() - 1), want)
+        .Home => {
+            let first = b.line_start(l) + indent_len(b.line(l))
+            if b.caret == first { b.line_start(l) } else { first }
+        }
+        .End => b.line_end(l)
+        .Top => 0
+        .Bottom => b.len()
+    }
+    b.place(to, extend)
+    if vertical { b.goal = .Some(want) }
+}
+
+/// Lines the selection touches; a selection ending at a line's start leaves that line out.
+fn Buffer.touched(b: Buffer) -> (u64, u64) {
+    let (lo, hi) = b.sel()
+    let a = b.line_of(lo)
+    let z = b.line_of(hi)
+    if z > a && b.line_start(z) == hi { (a, z - 1) } else { (a, z) }
+}
+
+@derive(Copy, Eq) pub enum LineOp { Indent, Outdent, Comment }
+
+pub fn Buffer.line_op(mut b: Buffer, op: LineOp) {
+    let (a, z) = b.touched()
+    let mark = if b.lang == "py" || b.lang == "sh" || b.lang == "toml" || b.lang == "yaml" || b.lang == "yml" { "#" } else { "//" }
+    let all = true
+    let least = std.u64.MAX
+    for i in a..=z {
+        let line = b.line(i)
+        let ind = indent_len(line)
+        if ind == line.len() { continue }
+        if !std.text.matches_at(line, ind, mark) { all = false }
+        if ind < least { least = ind }
+    }
+    if op is .Comment && least == std.u64.MAX { return }
+    let lo = b.line_start(a)
+    let hi = b.line_end(z)
+    let out = ""
+    for i in a..=z {
+        let line = b.line(i)
+        let ind = indent_len(line)
+        if i > a { out.push(if b.crlf { "\r\n" } else { "\n" }) }
+        if ind == line.len() && !(op is .Outdent) { out.push(line); continue }
+        match op {
+            .Indent => { out.push("    "); out.push(line) }
+            .Outdent => {
+                let cut: u64 = 0
+                if line.len() > 0 && line.byte(0) == 9u8 { cut = 1 }
+                else { while cut < TAB && cut < ind && line.byte(cut) == 32u8 { cut += 1 } }
+                out.push(line[cut..line.len()])
+            }
+            .Comment => if all {
+                let from = ind + mark.len()
+                let skip = if from < line.len() && line.byte(from) == 32u8 { from + 1 } else { from }
+                out.push(line[0..ind])
+                out.push(line[skip..line.len()])
+            } else {
+                out.push(line[0..least])
+                out.push("$mark ")
+                out.push(line[least..line.len()])
+            }
+        }
+    }
+    let multi = b.has_sel()
+    let back = b.len() - b.caret
+    let n = out.len()
+    if !b.replace(lo, hi, out, .Block) { return }
+    if multi { b.anchor = lo; b.caret = lo + n }
+    else { let at = if b.len() > back { b.len() - back } else { 0 }; b.place(std.num.max(at, lo), false) }
+}
+
+pub fn Buffer.duplicate(mut b: Buffer) {
+    let (a, z) = b.touched()
+    let text = b.doc.text()[b.line_start(a)..b.line_end(z)].clone()
+    let at = b.line_end(z)
+    let keep = b.caret + text.len() + 1
+    let nl = if b.crlf { "\r\n" } else { "\n" }
+    let _ = b.replace(at, at, "$nl$text", .Block)
+    b.place(if b.crlf { keep + 1 } else { keep }, false)
+}
+
+pub fn Buffer.delete_lines(mut b: Buffer) {
+    let (a, z) = b.touched()
+    if z + 1 < b.lines() {
+        let _ = b.replace(b.line_start(a), b.line_start(z + 1), "", .Block)
+    } else {
+        let from = if a > 0 { b.line_end(a - 1) } else { 0 }
+        let _ = b.replace(from, b.len(), "", .Block)
+    }
+}
+
+/// Scrolls as little as needed to show the caret in a `rows` by `cols` window.
+pub fn Buffer.reveal(mut b: Buffer, rows: u64, cols: u64) {
+    let (l, c) = b.pos(b.caret)
+    let r = std.num.max(rows, 1)
+    if l < b.top { b.top = l }
+    if l >= b.top + r { b.top = l + 1 - r }
+    let w = std.num.max(cols, 4)
+    if c < b.left { b.left = if c > 4 { c - 4 } else { 0 } }
+    if c + 2 >= b.left + w { b.left = c + 3 - w }
+}
+
+pub fn Buffer.scroll(mut b: Buffer, down: i64, right: i64, rows: u64) {
+    // The last line may move up to the middle, no further.
+    let last = std.num.max(b.lines().to_i64() - (rows / 2).to_i64() - 1, 0)
+    b.top = std.num.clamp(b.top.to_i64() + down, 0, last).to_u64()
+    b.left = std.num.clamp(b.left.to_i64() + right, 0, 2000).to_u64()
+}
+
+fn fold(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+/// First match of `q` in `hay` at or after `from`, ignoring ASCII case.
+pub fn find_in(hay: str, q: str, from: u64) -> Option<u64> { find_as(hay, q, from, Opts {}) }
+
+/// `exact` minds upper and lower case, `whole` only takes complete words.
+@derive(Copy) pub struct Opts { exact: bool = false, whole: bool = false }
+
+pub fn find_as(hay: str, q: str, from: u64, o: Opts) -> Option<u64> {
+    let h: [u8] = hay
+    let n: [u8] = q
+    if n.len() == 0 || h.len() < n.len() { return .None }
+    let i = from
+    while i + n.len() <= h.len() {
+        let k: u64 = 0
+        while k < n.len() && (h[i + k] == n[k] || (!o.exact && fold(h[i + k]) == fold(n[k]))) { k += 1 }
+        let z = i + n.len()
+        if k == n.len() && !(o.whole && ((i > 0 && is_word(h[i - 1]) && is_word(n[0])) || (z < h.len() && is_word(h[z]) && is_word(h[z - 1])))) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Selects the next or previous match, wrapping round the file.
+pub fn Buffer.find(mut b: Buffer, q: str, forward: bool, from_start: bool, o: Opts) -> bool {
+    let (lo, hi) = b.sel()
+    let text = b.doc.text()
+    let hit: Option<u64> = .None
+    if forward {
+        hit = find_as(text, q, if from_start { lo } else { hi }, o)
+        if hit is .None { hit = find_as(text, q, 0, o) }
+    } else {
+        let at: u64 = 0
+        let last: Option<u64> = .None
+        while find_as(text, q, at, o) is .Some(p) {
+            if p >= lo && hit is .Some(_) { break }
+            if p < lo { hit = .Some(p) } else { last = .Some(p) }
+            at = p + 1
+        }
+        if hit is .None { hit = last }
+    }
+    let .Some(p) = hit else { return false }
+    b.place(p + q.len(), false)
+    b.anchor = p
+    true
+}
+
+pub fn Buffer.replace_all(mut b: Buffer, q: str, with: str, o: Opts) -> u64 {
+    let out = ""
+    let n: u64 = 0
+    let at: u64 = 0
+    {
+        let text = b.doc.text()
+        while find_as(text, q, at, o) is .Some(p) {
+            out.push(text[at..p])
+            out.push(with)
+            at = p + q.len()
+            n += 1
+        }
+        out.push(text[at..text.len()])
+    }
+    if n > 0 {
+        let caret = b.caret
+        let _ = b.replace(0, b.len(), out, .Block)
+        b.place(std.num.min(caret, b.len()), false)
+    }
+    n
+}
+
+/// Moves the touched lines one line up or down.
+pub fn Buffer.shift_lines(mut b: Buffer, down: bool) {
+    let (a, z) = b.touched()
+    if (down && z + 1 >= b.lines()) || (!down && a == 0) { return }
+    let nl = if b.crlf { "\r\n" } else { "\n" }
+    let from = if down { a } else { a - 1 }
+    let to = if down { z + 1 } else { z }
+    let block = b.doc.text()[b.line_start(a)..b.line_end(z)].clone()
+    let other = b.line(if down { to } else { from }).to_owned()
+    let anchor = b.anchor - b.line_start(a)
+    let caret = b.caret - b.line_start(a)
+    let lo = b.line_start(from)
+    let hi = b.line_end(to)
+    let _ = b.replace(lo, hi, if down { "$other$nl$block" } else { "$block$nl$other" }, .Block)
+    let base = if down { lo + other.len() + nl.len() } else { lo }
+    b.anchor = std.num.min(base + anchor, b.len())
+    b.caret = std.num.min(base + caret, b.len())
+}
+
+/// Joins the touched lines with the next one, leaving one space.
+pub fn Buffer.join(mut b: Buffer) {
+    let (a, z) = b.touched()
+    let last = std.num.max(z, a + 1)
+    if last >= b.lines() { return }
+    let out = b.line(a).to_owned()
+    let at: u64 = 0
+    for i in a + 1..=last {
+        while out.len() > 0 && out.ends_with(" ") { out = out[0..out.len() - 1].clone() }
+        at = out.len()
+        let more = std.text.trim(b.line(i))
+        if !more.is_empty() { if !out.is_empty() { out.push(" ") }; out.push(more) }
+    }
+    let lo = b.line_start(a)
+    let _ = b.replace(lo, b.line_end(last), out, .Block)
+    b.place(lo + at, false)
+}
+
+/// Upper or lower case for the selection, or the word at the caret.
+pub fn Buffer.recase(mut b: Buffer, up: bool) {
+    if !b.has_sel() { let at = b.caret; b.select_word(at) }
+    let (lo, hi) = b.sel()
+    if lo == hi { return }
+    let text = b.sel_text()
+    let made = if up { text.upper() } else { text.lower() }
+    let n = made.len()
+    let _ = b.replace(lo, hi, made, .Block)
+    b.anchor = lo
+    b.caret = lo + n
+}
+
+/// The bracket next to the caret and its partner.
+pub fn Buffer.brackets(b: Buffer) -> Option<(u64, u64)> {
+    let t: [u8] = b.doc.text()
+    for at in [b.caret, if b.caret > 0 { b.caret - 1 } else { b.caret }] {
+        if at >= t.len() { continue }
+        let c = t[at]
+        let (mate, fwd): (u8, bool) = match c { 40u8 => (41u8, true), 91u8 => (93u8, true), 123u8 => (125u8, true), 41u8 => (40u8, false), 93u8 => (91u8, false), 125u8 => (123u8, false), _ => continue }
+        let depth: u64 = 0
+        let i = at
+        let left: u64 = 200_000
+        while left > 0 {
+            left -= 1
+            if t[i] == c { depth += 1 } else if t[i] == mate { depth -= 1 }
+            if depth == 0 { return .Some((at, i)) }
+            if fwd { i += 1; if i >= t.len() { break } } else { if i == 0 { break }; i -= 1 }
+        }
+    }
+    .None
+}
+
+/// Runs `op` at every cursor, last one first so that earlier places stay valid. One undo step takes it all back.
+pub fn Buffer.each(mut b: Buffer, op: |mut Buffer| -> ()) {
+    if b.more.is_empty() { op(mut b); return }
+    let all = std.mem.take(mut b.more)
+    all.push((b.anchor, b.caret))
+    let main = b.caret
+    all.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => y.1.cmp(x.1) })
+    let from = b.undo_groups.len()
+    let done: Vec<(u64, u64)> = []
+    let at_main: u64 = 0
+    for k in 0..all.len() {
+        let n = b.len()
+        b.anchor = std.num.min(all[k].0, n)
+        b.caret = std.num.min(all[k].1, n)
+        if all[k].1 == main { at_main = k }
+        op(mut b)
+        let now = b.len()
+        for d in 0..done.len() { done[d] = (done[d].0 + now - n, done[d].1 + now - n) }
+        done.push((b.anchor, b.caret))
+    }
+    if b.undo_groups.len() > from {
+        let g = b.undo_groups[from]
+        for k in from..b.undo_groups.len() { b.undo_groups[k] = g }
+        b.group = g
+    }
+    b.anchor = done[at_main].0
+    b.caret = done[at_main].1
+    for d in done { if d.1 != b.caret && !b.has_cursor(d.1) { b.more.push(d) } }
+}
+
+fn Buffer.has_cursor(b: Buffer, at: u64) -> bool { for m in b.more { if m.1 == at { return true } }; false }
+
+/// Adds a cursor at `at`, or takes the one there away.
+pub fn Buffer.toggle_cursor(mut b: Buffer, at: u64) {
+    if at == b.caret {
+        let last = b.more.pop() catch { std.NotFound { .. } => return }
+        b.anchor = last.0
+        b.caret = last.1
+        return
+    }
+    for i in 0..b.more.len() { if b.more[i].1 == at { let _ = b.more.remove(i) catch { std.NotFound { .. } => return }; return } }
+    b.more.push((b.anchor, b.caret))
+    b.place(at, false)
+}
+
+/// Selects the word at the cursor; once something is selected, also the next place with the same text.
+pub fn Buffer.select_next(mut b: Buffer) {
+    if !b.has_sel() { let at = b.caret; b.select_word(at); return }
+    let q = b.sel_text()
+    let (_, from) = b.sel()
+    let n: u64 = 0
+    while n <= b.more.len() + 1 {
+        n += 1
+        let hit = find_as(b.doc.text(), q, from, Opts { exact: true })
+        if hit is .None { hit = find_as(b.doc.text(), q, 0, Opts { exact: true }) }
+        let .Some(p) = hit else { return }
+        let z = p + q.len()
+        if z != b.caret && p != b.caret && !b.has_cursor(z) && !b.has_cursor(p) {
+            b.more.push((b.anchor, b.caret))
+            b.anchor = p
+            b.caret = z
+            return
+        }
+        from = z
+    }
+}
+
+/// Adds a cursor one line above the topmost or below the lowest one.
+pub fn Buffer.cursor_line(mut b: Buffer, down: bool) {
+    let edge = b.caret
+    for m in b.more { if (down && m.1 > edge) || (!down && m.1 < edge) { edge = m.1 } }
+    let (l, _) = b.pos(edge)
+    let (_, col) = b.pos(b.caret)
+    if (down && l + 1 >= b.lines()) || (!down && l == 0) { return }
+    b.more.push((b.anchor, b.caret))
+    let to = b.at(if down { l + 1 } else { l - 1 }, col)
+    b.place(to, false)
+}
+
+/// Every selection as (start, end, caret), the main one last.
+pub fn Buffer.sels(b: Buffer) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for m in b.more { out.push((std.num.min(m.0, m.1), std.num.max(m.0, m.1), m.1)) }
+    let (lo, hi) = b.sel()
+    out.push((lo, hi, b.caret))
+    out
+}
+
+/// Compares with the committed text again if the text changed since.
+pub fn Buffer.compare(mut b: Buffer) {
+    let .Some(base) = b.base.clone() else { b.marks.clear(); return }
+    let rev = b.doc.rev()
+    if b.marked is .Some(r) && r == rev { return }
+    b.marked = .Some(rev)
+    b.marks = marks_of(base.lines(), b.doc.text().lines())
+}
+
+/// Marks for the lines of `now` against `old`.
+pub fn marks_of(old: Vec<str>, now: Vec<str>) -> Vec<Mark> {
+    let out: Vec<Mark> = Vec.filled(now.len(), Mark.Same)
+    let a: u64 = 0
+    while a < old.len() && a < now.len() && old[a] == now[a] { a += 1 }
+    let x = old.len()
+    let y = now.len()
+    while x > a && y > a && old[x - 1] == now[y - 1] { x -= 1; y -= 1 }
+    let n = x - a
+    let m = y - a
+    if n == 0 && m == 0 { return out }
+    // Which middle lines have a partner: longest common subsequence, unless that gets too big.
+    let kept_old: Vec<bool> = Vec.filled(n, false)
+    let kept: Vec<bool> = Vec.filled(m, false)
+    if n > 0 && m > 0 && n * m <= 4_000_000 {
+        let w = m + 1
+        let t: Vec<u32> = Vec.filled((n + 1) * w, 0u32)
+        for ri in 0..n {
+            let i = n - 1 - ri
+            for rj in 0..m {
+                let j = m - 1 - rj
+                t[i * w + j] = if old[a + i] == now[a + j] { t[(i + 1) * w + j + 1] + 1u32 } else { std.num.max(t[(i + 1) * w + j], t[i * w + j + 1]) }
+            }
+        }
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < n && j < m {
+            if old[a + i] == now[a + j] { kept_old[i] = true; kept[j] = true; i += 1; j += 1 }
+            else if t[(i + 1) * w + j] >= t[i * w + j + 1] { i += 1 } else { j += 1 }
+        }
+    }
+    // Walk both sides: a run with old and new lines is a change, only new ones are additions.
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n || j < m {
+        let gone: u64 = 0
+        while i < n && !kept_old[i] { gone += 1; i += 1 }
+        let start = j
+        while j < m && !kept[j] { j += 1 }
+        for k in start..j { out[a + k] = if k - start < gone { .Changed } else { .Added } }
+        if gone > 0 && start == j && out.len() > 0 { let at = std.num.min(a + j, out.len() - 1); if out[at] is .Same { out[at] = .Cut } }
+        if i < n && j < m { i += 1; j += 1 }
+    }
+    out
+}

@@ -1,0 +1,2 @@
+Octicons 4.4.0 (fonts/octicons.ttf)
+Copyright (c) GitHub, Inc., SIL Open Font License 1.1 (Text siehe OFL.txt)

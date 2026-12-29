@@ -1,0 +1,281 @@
+/// Reads declarations out of Blood source, for completions, the symbol list and "go to declaration".
+/// Works line by line from the indentation, so half-typed code does not throw it off.
+namespace ichr
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Fn, Method, Type, Variant, Field, Const, Module, Keyword, Snippet, Word }
+
+pub struct Sym {
+    word: str
+    /// Full name of what holds it: `std.Vec` for `push`.
+    owner: str
+    kind: Kind
+    sig: str
+    doc: str = ""
+    /// Bare type name of a method's receiver, and of what comes back or a field holds.
+    recv: str = ""
+    ret: str = ""
+    path: str = ""
+    line: u64 = 0
+}
+
+fn word_end(s: str, from: u64, dots: bool) -> u64 {
+    let i = from
+    while i < s.len() && (is_word(s.byte(i)) || (dots && s.byte(i) == 46u8)) { i += 1 }
+    i
+}
+
+/// First segment after the last dot.
+pub fn tail_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != 46u8 { i -= 1 }
+    path[i..path.len()].clone()
+}
+
+pub fn head_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != 46u8 { i -= 1 }
+    if i == 0 { "" } else { path[0..i - 1].clone() }
+}
+
+/// `mut v: std.Vec<T>` and `Option<str>` reduced to `Vec` and `Option`; slices become `slice`.
+pub fn bare_type(text: str) -> str {
+    let t = std.text.trim(text)
+    for p in ["mut ", "move ", "view "] { if t.starts_with(p) { t = std.text.trim(t[p.len()..t.len()]) } }
+    if t.starts_with("[") { return "slice" }
+    let e = word_end(t, 0, true)
+    tail_of(t[0..e])
+}
+
+/// Byte after the bracket that closes the one at `at`, or the end.
+fn close_of(s: str, at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 40u8 || c == 91u8 || c == 123u8 { depth += 1 }
+        if c == 41u8 || c == 93u8 || c == 125u8 { if depth <= 1 { return i + 1 }; depth -= 1 }
+        i += 1
+    }
+    s.len()
+}
+
+/// Splits at the commas outside brackets.
+fn pieces(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 40u8 || c == 91u8 || c == 123u8 || c == 60u8 { depth += 1 }
+        if c == 41u8 || c == 93u8 || c == 125u8 || (c == 62u8 && i > 0 && s.byte(i - 1) != 45u8) { depth -= 1 }
+        if c == 44u8 && depth == 0 { out.push(s[from..i].clone()); from = i + 1 }
+    }
+    if from < s.len() { out.push(s[from..s.len()].clone()) }
+    out
+}
+
+fn open_paren(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) != 40u8 { i += 1 }
+    i
+}
+
+/// Where the text after a parameter list stops being signature.
+fn sig_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == 123u8 {
+            let before = std.text.trim(s[from..i])
+            if !(before.ends_with("needs") || before.ends_with("fails") || before.ends_with("from")) { return i }
+            i = close_of(s, i)
+            continue
+        }
+        if s.byte(i) == 32u8 && (std.text.matches_at(s, i, " requires ") || std.text.matches_at(s, i, " ensures ") || std.text.matches_at(s, i, " = ")) { return i }
+        i += 1
+    }
+    s.len()
+}
+
+/// Number of arguments a call written with a dot takes.
+pub fn Sym.args(y: Sym) -> u64 {
+    let a = open_paren(y.sig, 0)
+    if a >= y.sig.len() { return 0 }
+    let z = close_of(y.sig, a)
+    let n: u64 = 0
+    for p in pieces(y.sig[a + 1..z - 1]) { if !std.text.trim_view(p).is_empty() { n += 1 } }
+    if y.kind is .Method && n > 0 { n - 1 } else { n }
+}
+
+fn read_fn(text: str, owner_ns: str, inner: bool, doc: str, path: str, line: u64) -> Sym {
+    // `text` starts after `fn `.
+    let e = word_end(text, 0, true)
+    let name = text[0..e].clone()
+    let full = if inner { "$owner_ns.$name" } else { qualify(owner_ns, name) }
+    let a = open_paren(text, e)
+    let z = if a < text.len() { close_of(text, a) } else { text.len() }
+    let end = sig_end(text, z)
+    let recv = ""
+    let owner = head_of(full)
+    if a + 1 < z {
+        let ps = pieces(text[a + 1..z - 1])
+        if !ps.is_empty() {
+            let p = ps[0]
+            let k: u64 = 0
+            while k < p.len() && p.byte(k) != 58u8 { k += 1 }
+            if k < p.len() { recv = bare_type(p[k + 1..p.len()]) }
+        }
+    }
+    let method = !recv.is_empty() && (recv == tail_of(owner) || (recv == "str" && owner == "std.text"))
+    let ret = ""
+    let r = std.text.trim(text[z..end])
+    if r.starts_with("->") { ret = bare_type(r[2..r.len()]) }
+    let sig = "${tail_of(full)}${std.text.trim(text[e..end])}"
+    if sig.ends_with(";") { sig = std.text.trim(sig[0..sig.len() - 1]) }
+    Sym { word: tail_of(full), owner, kind: if method { .Method } else { .Fn }, sig
+        doc: doc.clone(), recv, ret, path: path.clone(), line }
+}
+
+fn qualify(ns: str, name: str) -> str {
+    let i: u64 = 0
+    while i < ns.len() && ns.byte(i) != 46u8 { i += 1 }
+    let first = "${ns[0..i].clone()}."
+    if ns.is_empty() || (name.contains(".") && name.starts_with(first)) { name.clone() } else { "$ns.$name" }
+}
+
+fn members(text: str, owner: str, kind: Kind, doc: str, path: str, line: u64, only_pub: bool, mut out: Vec<Sym>) {
+    let body = text.clone()
+    let i: u64 = 0
+    while i + 1 < body.len() { if body.byte(i) == 47u8 && body.byte(i + 1) == 47u8 { body = body[0..i].clone(); break }; i += 1 }
+    for raw in pieces(body) {
+        let t = std.text.trim(raw)
+        let hidden = t.starts_with("priv ")
+        for p in ["pub ", "priv ", "linear "] { if t.starts_with(p) { t = std.text.trim(t[p.len()..t.len()]) } }
+        let e = word_end(t, 0, false)
+        if e == 0 { continue }
+        let big = t.byte(0) >= 65u8 && t.byte(0) <= 90u8
+        if kind is .Variant {
+            if big { out.push(Sym { word: t[0..e].clone(), owner: owner.clone(), kind, sig: t.clone(), doc: doc.clone(), ret: tail_of(owner), path: path.clone(), line }) }
+        } else if e < t.len() && t.byte(e) == 58u8 && !(only_pub && hidden) {
+            out.push(Sym { word: t[0..e].clone(), owner: owner.clone(), kind, sig: t.clone(), doc: doc.clone(), ret: bare_type(t[e + 1..t.len()]), path: path.clone(), line })
+        }
+    }
+}
+
+fn past_marks(line: str) -> str {
+    // Attributes such as `@derive(Copy)` in front of a declaration.
+    let t = std.text.trim(line)
+    while t.starts_with("@") {
+        let e = word_end(t, 1, true)
+        if e < t.len() && t.byte(e) == 40u8 { e = close_of(t, e) }
+        t = std.text.trim(t[e..t.len()])
+    }
+    t
+}
+
+/// Adds every declaration in `text` to `out`.
+pub fn index_source(text: str, path: str, only_pub: bool, mut out: Vec<Sym>) {
+    let lines = text.lines()
+    let ns = ""
+    let doc = ""
+    let owner = ""
+    let kind = Kind.Field
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let at = i
+        let line = lines[i]
+        i += 1
+        let ind = indent_len(line)
+        if ind == line.len() { doc = ""; continue }
+        if std.text.matches_at(line, ind, "///") {
+            let more = std.text.trim(line[ind + 3..line.len()])
+            if doc.len() < 240 { if !doc.is_empty() { doc.push(" ") }; doc.push(more) }
+            continue
+        }
+        if std.text.matches_at(line, ind, "//") { doc = ""; continue }
+        let t = past_marks(line)
+        if t.is_empty() { continue }
+        if ind == 0 && t.starts_with("}") { owner = ""; doc = ""; continue }
+        if ind > 0 && owner.is_empty() { doc = ""; continue }
+        if ind > 0 && depth == 0 { depth = ind }
+        if ind > 0 && ind != depth { continue }
+        let hidden = t.starts_with("priv ")
+        let open = t.starts_with("pub ")
+        let more = true
+        let bare = t.clone()
+        while more {
+            more = false
+            for p in ["pub ", "priv ", "linear ", "shareable ", "extern ", "unsafe ", "async "] {
+                if bare.starts_with(p) { bare = std.text.trim(bare[p.len()..bare.len()]); more = true }
+            }
+        }
+        if bare.starts_with("fn ") && (ind == 0 || !(kind is .Variant | .Field)) {
+            let whole = bare[3..bare.len()].clone()
+            let a = open_paren(whole, 0)
+            let k: u64 = 0
+            while a < whole.len() && close_of(whole, a) == whole.len() && !whole.ends_with(")") && k < 12 && i < lines.len() {
+                whole.push(" ")
+                whole.push(std.text.trim(lines[i]))
+                i += 1
+                k += 1
+            }
+            if !only_pub || open || (ind > 0 && !hidden) {
+                out.push(read_fn(whole, if ind == 0 { ns } else { owner }, ind > 0, doc, path, at + 1))
+            }
+            doc = ""
+            continue
+        }
+        if ind > 0 { members(t, owner, kind, doc, path, at + 1, only_pub, mut out); doc = ""; continue }
+        owner = ""
+        depth = 0
+        let e = word_end(bare, 0, false)
+        let what = bare[0..e].clone()
+        let rest = std.text.trim(bare[e..bare.len()])
+        let name = rest[0..word_end(rest, 0, true)].clone()
+        if rest.ends_with(";") { rest = std.text.trim(rest[0..rest.len() - 1]) }
+        if what == "namespace" { ns = name }
+        else if !name.is_empty() && (what == "struct" || what == "enum" || what == "trait" || what == "service" || what == "layer" || what == "type" || what == "const") {
+            let full = qualify(ns, name)
+            let show = !only_pub || open
+            let cut: u64 = 0
+            while cut < rest.len() && rest.byte(cut) != 123u8 && !(rest.byte(cut) == 61u8 && what == "const") { cut += 1 }
+            let sig = "$what ${std.text.trim(rest[0..cut])}"
+            if show {
+                out.push(Sym { word: tail_of(full), owner: head_of(full), kind: if what == "const" { .Const } else { .Type }
+                    sig, doc: doc.clone(), ret: if what == "const" { "" } else { tail_of(full) }, path: path.clone(), line: at + 1 })
+            }
+            kind = if what == "enum" { .Variant } else if what == "struct" { .Field } else { .Fn }
+            if show && cut < rest.len() && what != "const" && what != "type" {
+                let z = close_of(rest, cut)
+                if z == rest.len() && !rest.ends_with("}") { owner = full }
+                else if !(kind is .Fn) { members(rest[cut + 1..z - 1], full, kind, "", path, at + 1, only_pub, mut out) }
+            }
+        }
+        doc = ""
+    }
+}
+
+fn letter(k: Kind) -> str {
+    match k { .Fn => "f", .Method => "m", .Type => "t", .Variant => "v", .Field => "p", .Const => "c", .Module => "n", .Keyword => "k", .Snippet => "s", .Word => "w" }
+}
+
+/// One symbol per line, as `data/std.txt` holds them.
+pub fn write_index(syms: Vec<Sym>) -> str {
+    let out = ""
+    for y in syms {
+        out.push("${letter(y.kind)}\t${y.owner}\t${y.word}\t${y.recv}\t${y.ret}\t${std.text.replace(y.sig, "\t", " ")}\t${std.text.replace(y.doc, "\t", " ")}\n")
+    }
+    out
+}
+
+pub fn read_index(text: str) -> Vec<Sym> {
+    let out: Vec<Sym> = []
+    for l in text.lines() {
+        let f = l.split("\t")
+        if f.len() != 7 { continue }
+        let kind: Kind = if f[0] == "f" { .Fn } else if f[0] == "m" { .Method } else if f[0] == "t" { .Type } else if f[0] == "v" { .Variant } else if f[0] == "p" { .Field } else { .Const }
+        out.push(Sym { word: f[2].clone(), owner: f[1].clone(), kind, sig: f[5].clone(), doc: f[6].clone(), recv: f[3].clone(), ret: f[4].clone() })
+    }
+    out
+}

@@ -1,0 +1,192 @@
+/// Settings, the last session, and the user's own colours and snippets. All are plain text files.
+namespace ichr
+
+pub struct Own { word: str, label: str, body: str }
+
+/// Folder of the settings, "" when the system names none.
+fn conf_dir() -> str needs { std.sys.Env } {
+    if on_windows() { return "${slash(std.sys.Env.var("APPDATA") ?? "${home_folder()}/AppData/Roaming")}/Ichr" }
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if base.starts_with("/") { return "$base/ichr" }
+    let home = home_folder()
+    if home.is_empty() { "" } else { "$home/.config/ichr" }
+}
+
+/// `key = value` of a line; "" when it is a comment or has no `=`.
+fn pair_of(line: str) -> (str, str) {
+    let t = std.text.trim(line)
+    if t.starts_with("#") { return ("", "") }
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) != 61u8 { i += 1 }
+    if i >= t.len() { return ("", "") }
+    (std.text.trim(t[0..i]), std.text.trim(t[i + 1..t.len()]))
+}
+
+/// Reads the settings; returns the folder and files of the last session.
+pub fn State.load_settings(mut s: State) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = conf_dir()
+    let root = ""
+    let files: Vec<str> = []
+    if dir.is_empty() { s.ask_look = s.choosing; return (root, files) }
+    if read_small("$dir/config") is .Some(t) {
+        for l in t.lines() {
+            let (k, v) = pair_of(l)
+            match k {
+                "stil" => for x in LOOKS { if x.key() == v { s.look = x } }
+                "fragen" => s.choosing = v != "nein"
+                "folgen" => s.follow = v != "nein"
+                "minimap" => s.minimap = v != "nein"
+                "pruefen" => s.auto = v != "nein"
+                "dateibaum" => s.tree = v != "nein"
+                "schrift" => { let n = std.num.parse_u64(v) ?? 14; s.size = std.num.clamp(n, 9, 30).to_f32() }
+                "ordner" => root = v
+                "datei" => files.push(v)
+                _ => {}
+            }
+        }
+    }
+    s.ask_look = s.choosing
+    s.load_own()
+    (root, files)
+}
+
+fn yes(b: bool) -> str { if b { "ja" } else { "nein" } }
+
+/// Writes the settings; false when that fails.
+pub fn State.save_settings(s: State) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dir = conf_dir()
+    if dir.is_empty() { return false }
+    let out = "# Einstellungen von Ichr, beim Beenden neu geschrieben\nstil = ${s.look.key()}\nfragen = ${yes(s.ask_look)}\nfolgen = ${yes(s.follow)}\nminimap = ${yes(s.minimap)}\npruefen = ${yes(s.auto)}\ndateibaum = ${yes(s.tree)}\nschrift = ${s.size.to_u64()}\nordner = ${s.root}\n"
+    for t in s.tabs { if !t.path.is_empty() { out.push("datei = ${t.path}\n") } }
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic("$dir/config", out)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Colours are `name = #rrggbb`; a `[schwarz]` line limits what follows to one look.
+pub fn read_paints(text: str) -> Vec<Paint> {
+    let out: Vec<Paint> = []
+    let look = ""
+    for l in text.lines() {
+        let t = std.text.trim(l)
+        if t.starts_with("[") && t.ends_with("]") { look = t[1..t.len() - 1].clone(); if look == "alle" { look = "" }; continue }
+        let (k, v) = pair_of(l)
+        if v.len() != 7 || v.byte(0) != 35u8 { continue }
+        let n: u32 = 0u32
+        let ok = true
+        for i in 1..7 {
+            let c = fold(v.byte(i))
+            let d: u8 = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else { ok = false; 0u8 }
+            n = n * 16u32 + d.to_u32()
+        }
+        if ok { out.push(Paint { look: look.clone(), name: k, color: n }) }
+    }
+    out
+}
+
+/// Snippets start with `## word: what it is`; the lines below are the text, `¦` marks places to fill in.
+pub fn read_own(text: str) -> Vec<Own> {
+    let out: Vec<Own> = []
+    let word = ""
+    let label = ""
+    let body: Vec<str> = []
+    let lines = text.lines()
+    lines.push("## ")
+    for l in lines {
+        if !l.starts_with("## ") { if !word.is_empty() { body.push(l.clone()) }; continue }
+        while !body.is_empty() && std.text.trim_view(body[body.len() - 1]).is_empty() { body.truncate(body.len() - 1) }
+        if !word.is_empty() && !body.is_empty() { out.push(Own { word: word.clone(), label: label.clone(), body: std.text.join(body, "\n") }) }
+        body.clear()
+        let head = l[3..l.len()].clone()
+        let i: u64 = 0
+        while i < head.len() && head.byte(i) != 58u8 { i += 1 }
+        word = std.text.trim(head[0..i])
+        label = if i < head.len() { std.text.trim(head[i + 1..head.len()]) } else { "" }
+    }
+    out
+}
+
+pub fn State.load_own(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = conf_dir()
+    s.paints = if read_small("$dir/farben") is .Some(t) { read_paints(t) } else { [] }
+    s.known.own = if read_small("$dir/bausteine") is .Some(t) { read_own(t) } else { [] }
+}
+
+const AGENTS_HEAD: str = "# Eigene Befehle für externe Agenten, eine Zeile je Agent: Name = Befehl\n# \"Text mit Leerzeichen\" bleibt in Anführungszeichen zusammen.\n# {hinweis} wird durch die Erklärung ersetzt, wie ein Agent Stellen im Editor zeigt.\n# Ein externer Agent kann Inhalte an seinen Anbieter senden.\n#\n# Mein Agent = befehl --option\n"
+
+/// The user's agents as (name, command).
+pub fn read_agents(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for l in text.lines() { let (k, v) = pair_of(l); if !k.is_empty() && !v.is_empty() { out.push((k, v)) } }
+    out
+}
+
+fn own_agents() -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if read_small("${conf_dir()}/agenten") is .Some(t) { read_agents(t) } else { [] }
+}
+
+/// Adds an agent to the user's list.
+fn State.keep_agent(mut s: State, name: str, line: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = conf_dir()
+    let path = "$dir/agenten"
+    let old = if !there(path) { Option.Some(AGENTS_HEAD.clone()) } else { read_small(path) }
+    let ok = if old is .Some(t) && !dir.is_empty() {
+        let gap = if t.is_empty() || t.ends_with("\n") { "" } else { "\n" }
+        try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic(path, "$t$gap$name = $line\n")?; true } catch { std.sys.IoError { .. } => false }
+    } else { false }
+    if !ok { s.fail_note("Der Befehl ließ sich nicht merken") }
+}
+
+/// Opens one of the user's files, with an explanation in it the first time.
+pub fn State.open_own(mut s: State, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = conf_dir()
+    if dir.is_empty() { s.fail_note("Kein Ordner für Einstellungen: HOME ist nicht gesetzt"); return }
+    let path = "$dir/$name"
+    if !there(path) {
+        let text = if name == "agenten" { AGENTS_HEAD.clone() } else if name == "farben" {
+            let t = "# Eigene Farben. Speichern genügt, der Editor übernimmt sie sofort.\n# Eine Zeile wie [schwarz] begrenzt die folgenden Farben auf einen Stil:\n# [klassisch] [vaporwave] [schwarz] [weiss] [alle]\n#\n# Namen: ${std.text.join([c.clone() for c in COLOR_NAMES], " ")}\n#\n# [schwarz]\n# accent = #fe0000\n"
+            t
+        } else {
+            "# Eigene Bausteine. Das Wort nach ## tippen und mit Eingabe einsetzen.\n# ¦ steht für eine Stelle zum Ausfüllen, Tab springt zur nächsten.\n\n## hallo: Beispiel\nstd.sys.Stdio.write_out(\"Hallo ¦\\n\")?\n"
+        }
+        try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic(path, text)? } catch { std.sys.IoError { .. } => { s.fail_note("$path lässt sich nicht anlegen"); return } }
+    }
+    let _ = s.open_file(path)
+}
+
+/// Runs `git` and returns what it printed; `.None` when it failed or is missing.
+fn git(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    // A project's own Git settings may name programs to start; looking at it must not start them.
+    for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", if on_windows() { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }] { std.sys.arg(mut cmd, a.clone()) }
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for a in args { std.sys.arg(mut cmd, a) }
+    try { let o = std.sys.Process.run(cmd)?; Option.Some(std.text.from_utf8_lossy(o.stdout)) } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => Option.None }
+}
+
+/// Reads the committed text of tab `i`.
+pub fn State.git_base(mut s: State, i: u64) needs { std.sys.Process, std.sys.Fs } {
+    if s.branch.is_empty() || i >= s.tabs.len() || s.tabs[i].path.is_empty() { return }
+    let dir = parent_of(s.tabs[i].path) catch { std.NotFound { .. } => return }
+    let spec = "HEAD:./${s.tabs[i].name}"
+    s.tabs[i].base = git(dir, ["show", "--no-textconv", "--no-ext-diff", spec])
+    s.tabs[i].marked = .None
+    s.tabs[i].compare()
+}
+
+/// Asks Git which files are new or changed, to colour the tree.
+pub fn State.git_files(mut s: State) needs { std.sys.Process } {
+    s.touched.clear()
+    if s.branch.is_empty() { return }
+    let .Some(top) = git(s.root, ["rev-parse", "--show-toplevel"]) else { return }
+    let base = std.text.trim(top)
+    let .Some(out) = git(s.root, ["status", "--porcelain", "-z", "--untracked-files=all", "--", "."]) else { return }
+    let skip = false
+    for e in out.split("\u{0}") {
+        // A renamed file is followed by its old name.
+        if skip { skip = false; continue }
+        if e.len() < 4 { continue }
+        if e.byte(0) == 82u8 || e.byte(0) == 67u8 { skip = true }
+        let fresh = e.byte(0) == 63u8 || e.byte(0) == 65u8
+        s.touched.push(("$base/${e[3..e.len()].clone()}", fresh))
+    }
+}

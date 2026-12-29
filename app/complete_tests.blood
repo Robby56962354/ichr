@@ -1,0 +1,67 @@
+namespace ichr
+
+fn known(here: str) -> Known {
+    let k = Known {}
+    index_source("namespace std\n/// Adds to the end.\npub fn std.Vec.push<T>(mut v: std.Vec<T>, move x: T) {}\npub fn std.Vec.len<T>(v: std.Vec<T>) -> u64 { 0 }\npub fn std.text.trim(s: str) -> str {\n}\npub fn std.text.len(s: str) -> u64 = 1\nnamespace std.sys\npub service std.sys.Stdio {\n    /// Writes bytes.\n    fn write_out(bytes: [u8]) fails { std.sys.IoError };\n}\n", "", true, mut k.std)
+    index_source(here, "", false, mut k.here)
+    k
+}
+
+/// Words offered at the `|` in `src`.
+fn at(src: str) -> str {
+    let i = find_in(src, "|", 0) ?? 0
+    let text = std.text.replace(src, "|", "")
+    let k = known(text)
+    let (_, _, got) = suggest(k, text, i, true, false)
+    let words: Vec<str> = [g.word.clone() for g in got]
+    std.text.join(words, " ")
+}
+
+const SRC: str = "namespace shop\n\n/// One line of a cart.\npub struct Line { sku: str, qty: u64 = 1 }\npub enum Status { Open, Paid { at: u64 } }\npub fn Line.new(sku: str) -> Line { Line { sku: sku.clone() } }\npub fn Line.total(l: Line) -> u64 { l.qty * 3 }\npub fn greet(name: str) -> str { name.clone() }\n\n"
+
+test "declarations are read with owner, receiver, result and doc" {
+    let k = known(SRC)
+    let y = k.std[0]
+    assert y.word == "push" && y.owner == "std.Vec" && y.recv == "Vec" && y.kind is .Method && y.doc == "Adds to the end."
+    assert y.args() == 1
+    let w = k.std[k.std.len() - 1]
+    assert w.word == "write_out" && w.owner == "std.sys.Stdio" && w.sig == "write_out(bytes: [u8]) fails { std.sys.IoError }"
+    let words: Vec<str> = [y.word.clone() for y in k.here]
+    assert std.text.join(words, " ") == "Line sku qty Status Open Paid new total greet"
+    assert k.here[1].ret == "str" && k.here[5].sig == "Paid { at: u64 }"
+}
+
+test "a member list follows the type of the value" {
+    assert at("${SRC}fn f() {\n    let l = Line.new(\"a\")\n    l.|\n}\n") == "qty sku total clone"
+    assert at("${SRC}fn f(xs: Vec<Line>) {\n    xs.pu|\n}\n") == "push"
+    assert at("${SRC}fn f(l: Line) {\n    l.sku.tr|\n}\n") == "trim"
+    assert at("${SRC}fn f() {\n    \"a\".tr|\n}\n") == "trim"
+    assert at("${SRC}fn f(l: Line) {\n    l.total().to_u8|\n}\n") == "to_u8"
+}
+
+test "a local name hides a namespace called the same" {
+    assert at("${SRC}fn f(text: Line) {\n    text.|\n}\n") == "qty sku total clone"
+    assert at("${SRC}fn f() {\n    std.text.tr|\n}\n") == "trim"
+}
+
+test "namespaces, types and variants list what they hold" {
+    assert at("std.sys.Stdio.wr|") == "write_out"
+    assert at("std.sy|") == "sys"
+    assert at("${SRC}fn f() { Status.|}") == "Open Paid"
+    assert at("${SRC}fn f() { x = .Pai| }").starts_with("Paid")
+}
+
+test "plain words offer functions, locals and keywords, but not new names" {
+    assert at("${SRC}fn f() { gre| }").starts_with("greet")
+    assert at("fn f(basket: u64) { bask| }").starts_with("basket")
+    assert at("fn f() { retu| }").starts_with("return")
+    assert at("fn gre|").is_empty()
+    assert at("let gre|").is_empty()
+    assert at("let x = 12|").is_empty()
+}
+
+test "the index file keeps its symbols" {
+    let k = known(SRC)
+    let back = read_index(write_index(k.std))
+    assert back.len() == k.std.len() && back[0].sig == k.std[0].sig && back[0].recv == "Vec"
+}

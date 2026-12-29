@@ -1,0 +1,359 @@
+/// Tree commands, the symbol index of the open folder, project search and the Git branch.
+namespace ichr
+
+/// Reads every Blood file of the folder into the symbol index.
+pub fn State.learn(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    s.known.proj.clear()
+    for f in sources(s.root) { if read_small(f) is .Some(t) { index_source(t, f, false, mut s.known.proj) } }
+}
+
+/// Refreshes the symbols of one file.
+fn State.relearn(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+    if !path.ends_with(".blood") { return }
+    let keep: Vec<Sym> = []
+    let old = std.mem.take(mut s.known.proj)
+    for y in move old { if y.path != path { keep.push(move y) } }
+    if read_small(path) is .Some(t) { index_source(t, path, false, mut keep) }
+    s.known.proj = move keep
+}
+
+pub fn State.find_branch(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    s.branch = ""
+    let dir = s.root.clone()
+    loop {
+        if read_small(join_path(dir, ".git/HEAD")) is .Some(t) {
+            let h = std.text.trim(t)
+            s.branch = if h.starts_with("ref: refs/heads/") { h[16..h.len()].clone() } else if h.len() > 7 { h[0..7].clone() } else { "" }
+            return
+        }
+        let up = parent_of(dir) catch { std.NotFound { .. } => return }
+        if up == dir { return }
+        dir = up
+    }
+}
+
+/// Opens the folders above `path` in the tree.
+pub fn State.unfold_to(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+    s.root_open = true
+    let i: u64 = 0
+    while i < s.nodes.len() {
+        if s.nodes[i].dir && !s.nodes[i].open && path.starts_with("${s.nodes[i].path}/") { s.expand(i) }
+        i += 1
+    }
+    s.picked = path.clone()
+}
+
+/// Folder that a new file goes into: the picked folder, or the one the picked file is in.
+pub fn State.home_dir(s: State) -> str needs { std.sys.Fs, std.sys.Process } {
+    if s.picked.is_empty() { return s.root.clone() }
+    if is_folder(s.picked) { return s.picked.clone() }
+    parent_of(s.picked) catch { std.NotFound { .. } => s.root.clone() }
+}
+
+fn State.fail_note(mut s: State, text: str) { s.note = text.clone(); s.alarm = true }
+
+pub fn State.create(mut s: State, path: str, dir: bool) needs { std.sys.Fs, std.sys.Process } {
+    if there(path) { s.fail_note("${s.shown(path)} gibt es schon"); return }
+    let ok = try {
+        if dir { std.sys.Fs.make_dir_all(path)? } else {
+            std.sys.Fs.make_dir_all(parent_of(path) catch { std.NotFound { .. } => s.root.clone() })?
+            std.sys.Fs.write_atomic(path, "")?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { s.fail_note("${s.shown(path)} lässt sich nicht anlegen"); return }
+    s.reload()
+    s.git_files()
+    s.unfold_to(path)
+    if !dir { let _ = s.open_file(path) }
+}
+
+pub fn State.move_to(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+    let from = s.picked.clone()
+    if from == path { return }
+    if there(path) { s.fail_note("${s.shown(path)} gibt es schon"); return }
+    let ok = try {
+        std.sys.Fs.make_dir_all(parent_of(path) catch { std.NotFound { .. } => s.root.clone() })?
+        std.sys.Fs.rename(from, path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { s.fail_note("${s.shown(from)} lässt sich nicht umbenennen"); return }
+    let inside = "$from/"
+    for i in 0..s.tabs.len() {
+        let p = s.tabs[i].path.clone()
+        if p == from || p.starts_with(inside) {
+            s.tabs[i].path = "$path${p[from.len()..p.len()].clone()}"
+            s.tabs[i].name = base_name(s.tabs[i].path)
+            s.tabs[i].lang = lang_of(s.tabs[i].name)
+            s.tabs[i].lex.clear()
+        }
+    }
+    s.reload()
+    s.git_files()
+    s.unfold_to(path)
+    s.learn()
+}
+
+pub fn State.copy_to(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+    if there(path) { s.fail_note("${s.shown(path)} gibt es schon"); return }
+    let from = s.picked.clone()
+    let ok = try { let _ = std.sys.Fs.copy_file(from, path)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { s.fail_note("${s.shown(from)} lässt sich nicht duplizieren"); return }
+    s.reload()
+    s.git_files()
+    s.unfold_to(path)
+    s.relearn(path)
+    let _ = s.open_file(path)
+}
+
+/// Bytes that a path keeps in a `.trashinfo` file; all others are written as `%XX`.
+fn percent(path: str) -> str {
+    let out = ""
+    let hexes = "0123456789ABCDEF"
+    let b: [u8] = path
+    for i in 0..path.len() {
+        let c = b[i]
+        if (is_word(c) && c < 128u8) || c == 47u8 || c == 45u8 || c == 46u8 || c == 126u8 { out.push(path[i..i + 1]) }
+        else { let h = (c >> 4u8).to_u64(); let l = (c & 15u8).to_u64(); out.push("%"); out.push(hexes[h..h + 1]); out.push(hexes[l..l + 1]) }
+    }
+    out
+}
+
+/// Moves the picked entry to the desktop's trash (freedesktop.org layout), so it can be restored there.
+pub fn State.trash(mut s: State) needs { WinShell, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let from = s.picked.clone()
+    if from.is_empty() || from == s.root { return }
+    if on_windows() {
+        let name = base_name(from)
+        if !recycle(from) { s.fail_note("${s.shown(from)} lässt sich nicht in den Papierkorb legen"); return }
+        s.binned(from, name)
+        return
+    }
+    let home = home_folder()
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if home.is_empty() && data.is_empty() { s.fail_note("Kein Papierkorb: HOME ist nicht gesetzt"); return }
+    let base = if data.is_empty() { "$home/.local/share/Trash" } else { "$data/Trash" }
+    let now = std.sys.Clock.wall()
+    let when = std.time.format_civil(std.time.local(now) catch { std.sys.IoError { .. } => std.time.utc(now) }, "%Y-%m-%dT%H:%M:%S")
+    let name = base_name(from)
+    let as_name = name.clone()
+    let n: u64 = 2
+    while there("$base/files/$as_name") || there("$base/info/$as_name.trashinfo") { as_name = "$name.$n"; n += 1 }
+    let info = "$base/info/$as_name.trashinfo"
+    let ok = try {
+        std.sys.Fs.make_dir_all("$base/files")?
+        std.sys.Fs.make_dir_all("$base/info")?
+        std.sys.Fs.write_atomic(info, "[Trash Info]\nPath=${percent(from)}\nDeletionDate=$when\n")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let moved = ok && try { std.sys.Fs.rename(from, "$base/files/$as_name")?; true } catch { std.sys.IoError { .. } => false }
+    if !moved {
+        if ok { let _ = clear_away(info) }
+        s.fail_note("${s.shown(from)} lässt sich nicht in den Papierkorb legen")
+        return
+    }
+    s.binned(from, name)
+}
+
+/// Clears up after `from` went to the trash.
+fn State.binned(mut s: State, from: str, name: str) needs { std.sys.Fs, std.sys.Process } {
+    let i = s.tabs.len()
+    while i > 0 {
+        i -= 1
+        // A tab with unsaved changes stays open, so nothing typed is lost.
+        if !s.tabs[i].dirty && (s.tabs[i].path == from || s.tabs[i].path.starts_with("$from/")) { s.drop_tab(i) }
+    }
+    s.picked = ""
+    s.reload()
+    s.git_files()
+    s.learn()
+    s.note = "$name liegt im Papierkorb"
+    s.alarm = false
+}
+
+/// Lists every line of the folder's text files that holds `q`.
+pub fn State.search(mut s: State, q: str) needs { std.sys.Fs, std.sys.Process } {
+    s.hits.clear()
+    s.hit_text = q.clone()
+    s.walk()
+    let files: u64 = 0
+    let o = Opts { exact: s.exact, whole: s.whole }
+    for f in s.files {
+        if s.hits.len() >= 2_000 { break }
+        let path = join_path(s.root, f)
+        let .Some(t) = read_small(path) else { continue }
+        if find_as(t, q, 0, o) is .None { continue }
+        files += 1
+        let n: u64 = 0
+        for l in t.lines() {
+            n += 1
+            if find_as(l, q, 0, o) is .Some(p) {
+                if s.hits.len() < 2_000 { s.hits.push(Diag { path: path.clone(), line: n, col: col_in(l, p) + 1, text: std.text.trim(std.text.replace(l, "\t", "    ")) }) }
+            }
+        }
+    }
+    s.panel = true
+    s.show_hits = true
+    s.term_at = .None
+    s.note = if s.hits.is_empty() { "Kein Treffer für $q" } else { "${s.hits.len()}${if s.hits.len() == 2_000 { "+" } else { "" }} Treffer in $files ${if files == 1 { "Datei" } else { "Dateien" }}" }
+    s.alarm = false
+}
+
+/// Goes to where the name at the caret is declared.
+pub fn State.declaration(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    if s.active >= s.tabs.len() { return }
+    s.look_around()
+    let (path, line, note) = {
+        let b = s.tabs[s.active]
+        let t = b.doc.text()
+        let z = b.caret
+        while z < t.len() && is_word(t.byte(z)) { z += 1 }
+        let a = z
+        while a > 0 && is_word(t.byte(a - 1)) { a -= 1 }
+        if a == z { return }
+        let word = t[a..z].clone()
+        let full = word.clone()
+        if a > 0 && t.byte(a - 1) == 46u8 {
+            let from = expr_start(t, a - 1)
+            let expr = t[from..a - 1].clone()
+            let kind = type_of(s.known, t, a - 1, expr, 0)
+            if !kind.is_empty() { full = "$kind.$word" } else if word_end(expr, 0, true) == expr.len() && !expr.is_empty() { full = "$expr.$word" }
+        }
+        s.known.whereis(word, full)
+    }
+    if line == 0 { s.note = move note; s.alarm = false; return }
+    if path.is_empty() || path == s.tabs[s.active].path {
+        let at = s.tabs[s.active].at(line - 1, 0)
+        s.tabs[s.active].place(at, false)
+        s.middle()
+    } else { s.visit(path, line, 1) }
+}
+
+/// File and line of a declaration, or line 0 and what to say instead.
+fn Known.whereis(k: Known, word: str, full: str) -> (str, u64, str) {
+    for exact in [true, false] {
+        for l in 0..2 { for y in k.list(l) { if if exact { names(y, full) } else { y.word == word } { return (y.path.clone(), y.line, "") } } }
+        for y in k.std { if exact && names(y, full) { return ("", 0, "Standardbibliothek: ${y.owner}.${y.sig}") } }
+    }
+    ("", 0, "Keine Deklaration für $word gefunden")
+}
+
+/// Scrolls so that the caret's line sits mid-window.
+pub fn State.middle(mut s: State) {
+    if s.active >= s.tabs.len() { return }
+    let top = s.tabs[s.active].line_of(s.tabs[s.active].caret)
+    let half = s.rows / 2
+    s.tabs[s.active].top = if top > half { top - half } else { 0 }
+    s.reveal()
+}
+
+/// Opens, refreshes or closes the suggestion list for the caret.
+pub fn State.offer(mut s: State, manual: bool) {
+    s.comp.open = false
+    if s.active >= s.tabs.len() || s.tabs[s.active].has_sel() { return }
+    let i = s.active
+    let l = s.tabs[i].line_of(s.tabs[i].caret)
+    s.tabs[i].highlight(l + 1)
+    s.look_around()
+    let (from, query, items) = {
+        let b = s.tabs[i]
+        let t = b.doc.text()
+        if !manual && l < b.lex.len() {
+            // Inside text and comments nothing pops up by itself.
+            let lx = b.lex[l]
+            let spans: Vec<syntax.Span> = []
+            let head = b.doc.text()[b.line_start(l)..b.caret].clone()
+            syntax.lex_line(mut lx, head, mut spans)
+            if !spans.is_empty() {
+                let tone = spans[spans.len() - 1].tone
+                let shut = head.ends_with("\"") || head.ends_with(".")
+                if tone is .Comment || (tone is .StringLit && !shut) { return }
+            }
+        }
+        let call = b.caret >= t.len() || t.byte(b.caret) != 40u8
+        suggest(s.known, t, b.caret, call, manual)
+    }
+    if s.tabs[i].lang != "blood" {
+        let words: Vec<Sug> = []
+        for g in move items { if g.kind is .Word { words.push(move g) } }
+        items = move words
+    }
+    if items.is_empty() || (!manual && items[0].word == query && !(items[0].kind is .Snippet)) { return }
+    s.comp = Comp { open: true, from, query, items: move items, pick: 0 }
+}
+
+/// Puts the picked suggestion into the text.
+pub fn State.accept(mut s: State) {
+    if !s.comp.open || s.active >= s.tabs.len() || s.comp.pick >= s.comp.items.len() { return }
+    s.comp.open = false
+    let i = s.active
+    let raw = s.comp.items[s.comp.pick].insert.clone()
+    let from = s.comp.from
+    let to = s.tabs[i].caret
+    if from > to { return }
+    if raw.contains("\n") {
+        let l = s.tabs[i].line_of(from)
+        let pad = { let line = s.tabs[i].line(l); line[0..indent_len(line)].clone() }
+        raw = std.text.replace(raw, "\n", if s.tabs[i].crlf { "\r\n$pad" } else { "\n$pad" })
+    }
+    let parts = raw.split(STOP)
+    let text = std.text.join(parts, "")
+    s.tabs[i].joinable = false
+    s.stops.clear()
+    if !s.tabs[i].more.is_empty() {
+        let typed = to - from
+        s.tabs[i].each({ mut b => let at = b.caret; if at >= typed { let _ = b.replace(at - typed, at, text, .Block) } })
+        s.reveal()
+        return
+    }
+    let _ = s.tabs[i].replace(from, to, text, .Block)
+    if parts.len() > 1 {
+        let n = s.tabs[i].len()
+        let at = from
+        for k in 0..parts.len() { at += parts[k].len(); s.stops.push(n - at) }
+        // The last piece ends the snippet, which is also where the last Tab goes.
+        let _ = s.next_stop()
+    }
+    s.reveal()
+}
+
+/// Moves to the next place to fill in; false when there is none.
+pub fn State.next_stop(mut s: State) -> bool {
+    if s.stops.is_empty() || s.active >= s.tabs.len() { return false }
+    let d = s.stops.remove(0) catch { std.NotFound { .. } => return false }
+    let n = s.tabs[s.active].len()
+    if d > n { s.stops.clear(); return false }
+    s.tabs[s.active].place(n - d, false)
+    true
+}
+
+/// Keeps what depends on the text up to date: its symbols, Git marks, and the lines that problems point at.
+pub fn State.look_around(mut s: State) {
+    if s.active >= s.tabs.len() { s.trail = ""; return }
+    let i = s.active
+    s.tabs[i].compare()
+    let rev = s.tabs[i].doc.rev()
+    let lines = s.tabs[i].lines()
+    let path = s.tabs[i].path.clone()
+    if s.seen_path != path || s.seen_rev != rev {
+        if s.seen_path == path && s.seen_lines != lines && !path.is_empty() {
+            // Lines were added or taken away above some problems: move those along.
+            let at = s.tabs[i].line_of(s.tabs[i].caret) + 1
+            let grown = lines > s.seen_lines
+            let by = if grown { lines - s.seen_lines } else { s.seen_lines - lines }
+            for d in mut s.diags {
+                if d.path != path { continue }
+                if grown && d.line + by > at { d.line += by } else if !grown && d.line > at { d.line = if d.line > at + by { d.line - by } else { at } }
+            }
+        }
+        s.known.here.clear()
+        if s.tabs[i].lang == "blood" && s.tabs[i].len() < 600_000 { index_source(s.tabs[i].doc.text(), path, false, mut s.known.here) }
+        s.seen_path = path
+        s.seen_rev = rev
+        s.seen_lines = lines
+    }
+    let at = s.tabs[i].line_of(s.tabs[i].caret) + 1
+    let name = ""
+    for y in s.known.here { if y.line <= at && y.kind is .Fn | .Method | .Type { name = if y.kind is .Method { "${tail_of(y.owner)}.${y.word}" } else { y.word.clone() } } }
+    s.trail = move name
+}

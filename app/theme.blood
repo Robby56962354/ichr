@@ -1,0 +1,130 @@
+/// Colours of the four looks, and the user's changes to them.
+namespace ichr
+
+@derive(Copy)
+pub struct Palette {
+    bg: ui.Color
+    side: ui.Color
+    border: ui.Color
+    line: ui.Color
+    sel: ui.Color
+    hit: ui.Color
+    hover: ui.Color
+    /// Fill of buttons and of the picked row.
+    raised: ui.Color
+    /// Fill of the picked row in the tree, menus and lists.
+    pick: ui.Color
+    fg: ui.Color
+    bright: ui.Color
+    dim: ui.Color
+    accent: ui.Color
+    keyword: ui.Color
+    string: ui.Color
+    comment: ui.Color
+    number: ui.Color
+    kind: ui.Color
+    func: ui.Color
+    prop: ui.Color
+    op: ui.Color
+    /// Git: new and changed lines and files.
+    added: ui.Color
+    changed: ui.Color
+    /// Uses the system's font for the interface instead of Rajdhani.
+    plain: bool
+}
+
+pub fn hex(c: u32) -> ui.Color {
+    ui.Color.srgb(((c >> 16u32) & 255u32).to_u8(), ((c >> 8u32) & 255u32).to_u8(), (c & 255u32).to_u8(), 1.0)
+}
+
+/// The looks to choose from at the start.
+@derive(Copy, Eq) pub enum Look { Classic, Vapor, Black, White }
+
+pub const LOOKS: [Look; 4] = [.Classic, .Vapor, .Black, .White]
+
+pub fn Look.name(l: Look) -> str { match l { .Classic => "Klassisch", .Vapor => "Vaporwave", .Black => "Schwarz", .White => "Weiß" } }
+/// Name in the settings files.
+pub fn Look.key(l: Look) -> str { match l { .Classic => "klassisch", .Vapor => "vaporwave", .Black => "schwarz", .White => "weiss" } }
+
+/// One line of the user's colour file; `look` is empty when it is meant for all looks.
+pub struct Paint { look: str, name: str, color: u32 }
+
+pub fn Palette.of(l: Look, paints: Vec<Paint>) -> Palette {
+    let p = match l { .Classic => Palette.classic(), .Vapor => Palette.vapor(), .Black => Palette.black(), .White => Palette.white() }
+    for c in paints { if c.look.is_empty() || c.look == l.key() { p.set(c.name, hex(c.color)) } }
+    p
+}
+
+pub const COLOR_NAMES: [str; 23] = ["bg", "side", "border", "line", "sel", "hit", "hover", "raised", "pick", "fg", "bright", "dim", "accent", "keyword", "string", "comment", "number", "kind", "func", "prop", "op", "added", "changed"]
+
+fn Palette.set(mut p: Palette, name: str, c: ui.Color) {
+    match name {
+        "bg" => p.bg = c, "side" => p.side = c, "border" => p.border = c, "line" => p.line = c, "sel" => p.sel = c, "hit" => p.hit = c, "hover" => p.hover = c
+        "raised" => p.raised = c, "pick" => p.pick = c, "fg" => p.fg = c, "bright" => p.bright = c, "dim" => p.dim = c, "accent" => p.accent = c
+        "keyword" => p.keyword = c, "string" => p.string = c, "comment" => p.comment = c, "number" => p.number = c, "kind" => p.kind = c, "func" => p.func = c
+        "prop" => p.prop = c, "op" => p.op = c, "added" => p.added = c, "changed" => p.changed = c
+        _ => {}
+    }
+}
+
+/// Black, hairlines and red, like Spotify Light.
+fn Palette.black() -> Palette {
+    Palette {
+        bg: hex(0x000000), side: hex(0x000000), border: hex(0x23262d), line: hex(0x0d0e11)
+        sel: hex(0x4a0d10), hit: hex(0x3a3d46), hover: hex(0x0d0e11), raised: hex(0x0d0e11), pick: hex(0x1d1f26)
+        fg: hex(0xc4c8d0), bright: hex(0xffffff), dim: hex(0x7a8196), accent: hex(0xfe0000)
+        keyword: hex(0xff3b3b), string: hex(0xe3b7a0), comment: hex(0x727889), number: hex(0xffa07a)
+        kind: hex(0xffffff), func: hex(0xf2c6c6), prop: hex(0xc4c8d0), op: hex(0xa0a4ad)
+        added: hex(0x4fbf67), changed: hex(0xe0a030), plain: false
+    }
+}
+
+/// Based on One Dark, see THIRD_PARTY_NOTICES.md.
+fn Palette.classic() -> Palette {
+    Palette {
+        bg: hex(0x282c34), side: hex(0x21252b), border: hex(0x181a1f), line: hex(0x2c313a)
+        sel: hex(0x3e4451), hit: hex(0x4a5263), hover: hex(0x2c313a), raised: hex(0x353b45), pick: hex(0x3a3f4b)
+        fg: hex(0xabb2bf), bright: hex(0xd7dae0), dim: hex(0x7f8796), accent: hex(0x528bff)
+        keyword: hex(0xc678dd), string: hex(0x98c379), comment: hex(0x7f848e), number: hex(0xd19a66)
+        kind: hex(0xe5c07b), func: hex(0x61afef), prop: hex(0xe06c75), op: hex(0x9da5b4)
+        added: hex(0x73c990), changed: hex(0xe2c08d), plain: true
+    }
+}
+
+/// Neon on violet.
+fn Palette.vapor() -> Palette {
+    Palette {
+        bg: hex(0x1b1136), side: hex(0x150c2b), border: hex(0x3d2670), line: hex(0x25184a)
+        sel: hex(0x552d94), hit: hex(0x43307a), hover: hex(0x25184a), raised: hex(0x2a1b54), pick: hex(0x3a2470)
+        fg: hex(0xdcd3f8), bright: hex(0xffffff), dim: hex(0x9a89cf), accent: hex(0xff5fd2)
+        keyword: hex(0xff7edb), string: hex(0x72f1b8), comment: hex(0x8d7dc4), number: hex(0xfede5d)
+        kind: hex(0x36f9f6), func: hex(0x7fc8ff), prop: hex(0xff9e8a), op: hex(0xb4a7e6)
+        added: hex(0x72f1b8), changed: hex(0xfede5d), plain: false
+    }
+}
+
+/// Based on One Light, see THIRD_PARTY_NOTICES.md.
+fn Palette.white() -> Palette {
+    Palette {
+        bg: hex(0xffffff), side: hex(0xf3f3f4), border: hex(0xd8d8da), line: hex(0xf5f5f6)
+        sel: hex(0xd0dcff), hit: hex(0xe6e8ee), hover: hex(0xe8e8ea), raised: hex(0xffffff), pick: hex(0xdfe3ec)
+        fg: hex(0x383a42), bright: hex(0x121417), dim: hex(0x6f727b), accent: hex(0x526fff)
+        keyword: hex(0xa626a4), string: hex(0x3f8a3e), comment: hex(0x7c7e86), number: hex(0x986801)
+        kind: hex(0x9a6700), func: hex(0x3a6fe0), prop: hex(0xd2392c), op: hex(0x5c606b)
+        added: hex(0x2c9a45), changed: hex(0xb97a00), plain: true
+    }
+}
+
+pub fn Palette.ink(p: Palette, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Keyword => p.keyword
+        .StringLit | .Addition => p.string
+        .Comment => p.comment
+        .Number | .Constant => p.number
+        .Type => p.kind
+        .Function | .Info => p.func
+        .Property | .Deletion => p.prop
+        .Operator => p.op
+        .Plain | .Space | .Parameter | .Variable | .Punctuation => p.fg
+    }
+}

@@ -1,0 +1,184 @@
+/// What differs between Windows and the rest: folders, paths, and the programs of the system.
+/// Inside the editor every path is written with `/`, which Windows accepts as well.
+namespace ichr
+
+pub fn on_windows() -> bool { std.os.target() is .Windows }
+
+/// `path` with `/` between its parts.
+pub fn slash(path: str) -> str {
+    if !on_windows() { return path.clone() }
+    let p = std.text.replace(path, "\\", "/")
+    // `\\?\C:\x` is the long spelling of `C:\x`.
+    if p.starts_with("//?/") && p.len() > 5 && p.byte(5) == 58u8 { p[4..p.len()].clone() } else { p }
+}
+
+/// `path` as Windows programs expect it.
+fn backslash(path: str) -> str { if on_windows() { std.text.replace(path, "/", "\\") } else { path.clone() } }
+
+/// Whether `path` starts with a drive, such as `C:/`.
+pub fn has_drive(path: str) -> bool {
+    path.len() >= 2 && path.byte(1) == 58u8 && ((path.byte(0) >= 65u8 && path.byte(0) <= 90u8) || (path.byte(0) >= 97u8 && path.byte(0) <= 122u8))
+}
+
+pub fn join_path(base: str, child: str) -> str {
+    let c = slash(child)
+    if on_windows() && (has_drive(c) || c.starts_with("//")) { c } else { std.path.join(base, c) }
+}
+
+pub fn parent_of(path: str) -> str fails { std.NotFound } {
+    let up = std.path.parent(path)?
+    if on_windows() && up.len() == 2 && has_drive(up) { "$up/" } else { up }
+}
+
+/// The person's home folder, "" when the system names none.
+pub fn home_folder() -> str needs { std.sys.Env } {
+    slash(std.sys.Env.var(if on_windows() { "USERPROFILE" } else { "HOME" }) ?? "")
+}
+
+/// Folder for what may be thrown away, "" when the system names none.
+pub fn cache_folder() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    // Relative values are invalid by the standard.
+    if base.starts_with("/") { return "$base/ichr" }
+    let home = home_folder()
+    if home.is_empty() { "" } else { "$home/.cache/ichr" }
+}
+
+/// Removes `path` with all in it; false when something of it stays.
+pub fn clear_away(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Makes folder `path` so that only the person can look into it; false when that fails or something else is in the way.
+pub fn own_folder(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(parent_of(path) catch { std.NotFound { .. } => return false })?
+        if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700u32)? }
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir && (on_windows() || (st.mode & 0o077u16) == 0u16)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Folder for files that Windows programs keep on this machine only.
+pub fn local_data() -> str needs { std.sys.Env } {
+    let base = slash(std.sys.Env.var("LOCALAPPDATA") ?? "")
+    if base.is_empty() { "${home_folder()}/AppData/Local/Ichr" } else { "$base/Ichr" }
+}
+
+pub fn work_folder() -> str needs { std.sys.Fs, std.sys.Env } {
+    if on_windows() { return slash(std.path.resolve(".") catch { std.sys.IoError { .. } => "C:/" }) }
+    std.sys.Env.var("PWD") ?? "/"
+}
+
+fn windows_folder() -> str needs { std.sys.Env } { slash(std.sys.Env.var("SystemRoot") ?? "C:/Windows") }
+
+/// Whether process `pid` still runs.
+pub fn runs(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { .. } => false }
+}
+
+fn powershell() -> str needs { std.sys.Env } { "${windows_folder()}/System32/WindowsPowerShell/v1.0/powershell.exe" }
+
+/// The shell for a terminal on Windows, with its arguments.
+pub fn windows_shell(dirs: Vec<str>) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    for d in dirs { if there("$d/pwsh.exe") { return (backslash("$d/pwsh.exe"), ["-NoLogo"]) } }
+    let old = powershell()
+    if there(old) { return (backslash(old), ["-NoLogo"]) }
+    let none: Vec<str> = []
+    (std.sys.Env.var("ComSpec") ?? "C:\\Windows\\System32\\cmd.exe", none)
+}
+
+/// File that starts `name` from folder `dir`, "" when there is none.
+pub fn program_in(dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !on_windows() { return if there("$dir/$name") { "$dir/$name" } else { "" } }
+    // npm leaves scripts instead of programs.
+    for e in ["exe", "ps1", "cmd"] { if there("$dir/$name.$e") { return slash("$dir/$name.$e") } }
+    ""
+}
+
+/// Arguments for the command prompt; `call` keeps it from taking quotation marks off the ends.
+fn cmd_words(script: str, args: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["/d", "/c", "call", script.clone()]
+    for a in args { all.push(a.clone()) }
+    all
+}
+
+/// How to start `program` in a terminal: scripts need a shell on Windows.
+pub fn start_line(program: str, move args: Vec<str>) -> (str, Vec<str>) needs { std.sys.Env } {
+    if !on_windows() { return (program.clone(), args) }
+    let p = backslash(program)
+    if program.ends_with(".ps1") {
+        let all: Vec<str> = ["-NoLogo", "-ExecutionPolicy", "Bypass", "-File", p]
+        for a in args { all.push(a.clone()) }
+        return (backslash(powershell()), all)
+    }
+    if program.ends_with(".cmd") { return (std.sys.Env.var("ComSpec") ?? "C:\\Windows\\System32\\cmd.exe", cmd_words(p, args)) }
+    (p, args)
+}
+
+/// The part of the Windows shell that knows the Recycle Bin.
+pub shareable extern service WinShell {
+    @target(os: "windows")
+    priv fn file_operation(@ptr op: [u64]) -> i32 = "SHFileOperationW";
+    @target(os: "windows")
+    priv fn heap() -> u64 = "GetProcessHeap";
+    @target(os: "windows")
+    priv fn heap_take(heap: u64, flags: u32, size: u64) -> u64 = "HeapAlloc";
+    @target(os: "windows")
+    priv fn heap_give(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree";
+    @target(os: "windows")
+    priv fn copy_text(to: u64, @ptr from: [u16], room: i32) -> u64 = "lstrcpynW";
+}
+
+/// Moves `path` to the Recycle Bin. Windows asks first when it could only delete for good.
+pub fn recycle(path: str) -> bool needs { WinShell, std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .Windows) { return false }
+    let name: Vec<u16> = std.sys.utf8_to_utf16_nul(backslash(path))
+    let heap = WinShell.heap()
+    // Zeroed, and one place longer than the name: the list of names ends with an empty one.
+    let list = WinShell.heap_take(heap, 8, (name.len() + 1) * 2)
+    if list == 0 { return false }
+    let _ = WinShell.copy_text(list, name.view_of(), name.len().to_i32())
+    // SHFILEOPSTRUCTW: window, FO_DELETE, from, to, flags, and three fields that stay empty.
+    // Flags: undo (Recycle Bin), no question, no progress, no error box, warn before deleting for good.
+    let op: Vec<u64> = [0, 3, list, 0, 0x4454, 0, 0]
+    let code = WinShell.file_operation(op.view_of())
+    let _ = WinShell.heap_give(heap, 0, list)
+    code == 0 && !there(path)
+}
+
+/// Where `blood` is installed; its bare name when it is not in a usual place.
+pub fn blood_program() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = home_folder()
+    let local = slash(std.sys.Env.var("LOCALAPPDATA") ?? "")
+    for p in ["$local/Programs/Blood/bin/blood.exe", "$home/.blood/bin/blood.exe"] { if there(p) { return p.clone() } }
+    "blood"
+}
+
+/// `--job LOG PROGRAM ARGS...`: runs a program with its output in LOG and leaves the exit code in `LOG.done`.
+/// On Windows the editor starts itself this way; elsewhere a small shell does it.
+pub fn run_job(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } {
+    if words.len() < 2 { return 2u8 }
+    let log = words[0].clone()
+    let cmd = std.sys.command(words[1])
+    for i in 2..words.len() { std.sys.arg(mut cmd, words[i]) }
+    cmd.stdout = .File { path: log.clone(), append: false }
+    cmd.stderr = .File { path: log.clone(), append: false }
+    let code: i64 = try {
+        match std.sys.Process.run_status(cmd)?.status { .Code(c) => c.to_i64(), .Signal(_) => 143, _ => 1 }
+    } catch { std.sys.IoError { .. } => 127 }
+    try { std.sys.Fs.write_atomic("$log.done", "$code\n")? } catch { std.sys.IoError { .. } => return 1u8 }
+    0u8
+}
+
+/// Ends process `pid` and all it started.
+pub fn end_tree(pid: u64) needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("${windows_folder()}/System32/taskkill.exe")
+    for a in ["/T", "/F", "/PID", "$pid"] { std.sys.arg(mut cmd, a) }
+    let _ = try { let _ = std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Bold cut of the terminal's font: family and weight.
+pub fn windows_mono() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if there("${windows_folder()}/Fonts/CascadiaMono.ttf") { "Cascadia Mono" } else { "Consolas" }
+}

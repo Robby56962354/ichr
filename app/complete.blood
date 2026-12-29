@@ -1,0 +1,339 @@
+/// Suggestions while typing: what fits at the caret, best first.
+namespace ichr
+
+pub struct Sug {
+    word: str
+    insert: str
+    kind: Kind
+    right: str = ""
+    sig: str = ""
+    doc: str = ""
+    score: i64 = 0
+}
+
+pub struct Comp { open: bool = false, from: u64 = 0, query: str = "", items: Vec<Sug> = [], pick: u64 = 0 }
+
+/// Marks a place to fill in inside a snippet.
+pub const STOP: str = "¦"
+
+const KEYWORDS: [str; 46] = [
+    "as", "break", "catch", "const", "continue", "defer", "else", "ensures", "enum", "errdefer", "extern", "fail", "fails", "false", "fn", "for", "from",
+    "if", "impl", "in", "is", "let", "linear", "loop", "match", "move", "mut", "namespace", "needs", "priv", "provide", "pub", "requires", "return",
+    "self", "Self", "service", "struct", "test", "trait", "true", "try", "type", "unsafe", "view", "while",
+]
+const BUILTIN: [str; 18] = ["bool", "str", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "Vec", "Map", "Set", "Option", "Result", "Box"]
+
+struct Snip { word: str, label: str, body: str }
+const SNIPPETS: [Snip; 12] = [
+    Snip { word: "main", label: "Einstiegspunkt", body: "pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    std.sys.Stdio.write_out(\"¦\\n\")?\n}" },
+    Snip { word: "fn", label: "Funktion", body: "fn ¦(¦) {\n    ¦\n}" },
+    Snip { word: "pubfn", label: "Öffentliche Funktion", body: "pub fn ¦(¦) -> ¦ {\n    ¦\n}" },
+    Snip { word: "test", label: "Test", body: "test \"¦\" {\n    assert ¦\n}" },
+    Snip { word: "struct", label: "Struktur", body: "pub struct ¦ {\n    ¦\n}" },
+    Snip { word: "enum", label: "Aufzählung", body: "pub enum ¦ {\n    ¦\n}" },
+    Snip { word: "for", label: "Schleife", body: "for ¦ in ¦ {\n    ¦\n}" },
+    Snip { word: "while", label: "Schleife", body: "while ¦ {\n    ¦\n}" },
+    Snip { word: "if", label: "Bedingung", body: "if ¦ {\n    ¦\n}" },
+    Snip { word: "ifelse", label: "Bedingung mit else", body: "if ¦ {\n    ¦\n} else {\n    ¦\n}" },
+    Snip { word: "match", label: "Fallunterscheidung", body: "match ¦ {\n    ¦ => ¦\n}" },
+    Snip { word: "try", label: "Fehler abfangen", body: "try { ¦? } catch { ¦ => ¦ }" },
+]
+
+/// Fit of `word` for what was typed: whole start first, then word parts, `.None` when it does not fit.
+pub fn fit(word: str, q: str) -> Option<i64> {
+    if q.is_empty() { return .Some(0) }
+    if word.len() < q.len() { return .None }
+    let near: i64 = 0
+    let exact = true
+    for i in 0..q.len() {
+        if fold(word.byte(i)) != fold(q.byte(i)) { near = 0; exact = false; break }
+        near += if word.byte(i) == q.byte(i) { 12 } else { 10 }
+    }
+    if exact { return .Some(100_000 + near * 100 - word.len().to_i64()) }
+    // Otherwise the first letter must start a part of the word.
+    let i: u64 = 0
+    while i < word.len() {
+        if fold(word.byte(i)) == fold(q.byte(0)) && part_start(word, i) {
+            if score(word[i..word.len()].clone(), q) is .Some(n) { return .Some(n - i.to_i64()) }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn part_start(w: str, i: u64) -> bool {
+    if i == 0 || w.byte(i - 1) == 95u8 { return true }
+    w.byte(i) >= 65u8 && w.byte(i) <= 90u8 && w.byte(i - 1) >= 97u8
+}
+
+/// Which bytes of `word` the typed letters light up.
+pub fn lit(word: str, q: str) -> Vec<bool> {
+    let on: Vec<bool> = Vec.filled(word.len(), false)
+    let from: u64 = 0
+    let whole = q.len() <= word.len()
+    if whole { for i in 0..q.len() { if fold(word.byte(i)) != fold(q.byte(i)) { whole = false } } }
+    if !whole { while from < word.len() && !(!q.is_empty() && fold(word.byte(from)) == fold(q.byte(0)) && part_start(word, from)) { from += 1 } }
+    let k: u64 = 0
+    for i in from..word.len() { if k < q.len() && fold(word.byte(i)) == fold(q.byte(k)) { on[i] = true; k += 1 } }
+    on
+}
+
+/// Start of the expression that ends at byte `end`: names, dots, calls, indexes and strings.
+pub fn expr_start(t: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 {
+        let c = t.byte(i - 1)
+        if is_word(c) || c == 46u8 || c == 63u8 { i -= 1; continue }
+        if c == 41u8 || c == 93u8 {
+            let depth: u64 = 0
+            let k = i
+            while k > 0 {
+                let d = t.byte(k - 1)
+                if d == 10u8 && i - k > 400 { return i }
+                if d == 41u8 || d == 93u8 { depth += 1 }
+                if d == 40u8 || d == 91u8 { depth -= 1 }
+                k -= 1
+                if depth == 0 { break }
+            }
+            if depth > 0 { return i }
+            i = k
+            continue
+        }
+        if c == 34u8 && i == end {
+            let k = i - 1
+            while k > 0 && t.byte(k - 1) != 34u8 && t.byte(k - 1) != 10u8 { k -= 1 }
+            return if k > 0 && t.byte(k - 1) == 34u8 { k - 1 } else { i }
+        }
+        break
+    }
+    i
+}
+
+/// Everything known about names: the standard library, the open folder and the file being typed in.
+pub struct Known { std: Vec<Sym> = [], proj: Vec<Sym> = [], here: Vec<Sym> = [], own: Vec<Own> = [] }
+
+/// 0 is the file being typed in, 1 the folder, 2 the standard library.
+fn Known.list(k: Known, i: u64) -> [Sym] { if i == 0 { k.here } else if i == 1 { k.proj } else { k.std } }
+
+fn pick_sym(k: Known, ok: |Sym| -> bool) -> Option<Sym> {
+    for l in 0..3 { for y in k.list(l) { if ok(y) { return .Some(y.clone()) } } }
+    .None
+}
+
+/// `Vec.new` and `ichr.Buffer.new` both name `ichr.Buffer.new`-like symbols by their end.
+pub fn names(y: Sym, path: str) -> bool {
+    let h = head_of(path)
+    if y.word != tail_of(path) { return false }
+    if h.is_empty() { return true }
+    y.owner == h || y.owner.ends_with(".$h")
+}
+
+/// Type of an expression, as far as names and signatures tell; "" when unknown.
+pub fn type_of(k: Known, text: str, at: u64, expr: str, deep: u64) -> str {
+    let e = std.text.trim(expr)
+    if e.is_empty() || deep > 5 { return "" }
+    for p in ["mut ", "move ", "&"] { if e.starts_with(p) { e = std.text.trim(e[p.len()..e.len()]) } }
+    if e.starts_with("\"") { return "str" }
+    if e.starts_with("[") { return "Vec" }
+    if e.byte(0) >= 48u8 && e.byte(0) <= 57u8 { return "u64" }
+    // Walk `a.b(c).d` from the left.
+    let i = word_end(e, 0, false)
+    if i == 0 { return "" }
+    let first = e[0..i].clone()
+    let kind = ""
+    let path = first.clone()
+    let big = first.byte(0) >= 65u8 && first.byte(0) <= 90u8
+    if !big { kind = local_type(k, text, at, first, deep + 1) }
+    if big && i < e.len() && (e.byte(i) == 123u8 || e.byte(i) == 32u8) { return first }
+    while i < e.len() {
+        let c = e.byte(i)
+        if c == 63u8 { i += 1; continue }
+        if c == 40u8 || (c == 60u8 && kind.is_empty()) {
+            let a = if c == 40u8 { i } else { open_paren(e, i) }
+            if a >= e.len() { return "" }
+            i = close_of(e, a)
+            if kind.is_empty() {
+                let want = path.clone()
+                kind = if pick_sym(k, { y => y.kind is .Fn | .Method && names(y, want) }) is .Some(y) { if y.ret == "Self" { tail_of(y.owner) } else { y.ret.clone() } } else { "" }
+                if kind.is_empty() && pick_sym(k, { y => y.kind is .Variant && names(y, want) }) is .Some(y) { kind = y.ret.clone() }
+                if kind.is_empty() { return "" }
+            }
+            continue
+        }
+        if c == 91u8 { return "" }
+        if c == 32u8 {
+            let rest = std.text.trim(e[i..e.len()])
+            // `??` unwraps, which loses the name of what was inside.
+            return if rest.starts_with("{") && !kind.is_empty() { kind } else if rest.starts_with("{") { tail_of(path) } else { "" }
+        }
+        if c != 46u8 { return kind }
+        let z = word_end(e, i + 1, false)
+        let seg = e[i + 1..z].clone()
+        i = z
+        if kind.is_empty() { path = "$path.$seg"; continue }
+        let of = kind.clone()
+        kind = if seg == "clone" { of.clone() }
+            else if seg.starts_with("to_") && pick_sym(k, { y => y.word == seg && has_type(y, of) }) is .None { seg[3..seg.len()].clone() }
+            else if pick_sym(k, { y => y.word == seg && has_type(y, of) }) is .Some(y) { if y.ret == "Self" { of.clone() } else { y.ret.clone() } }
+            else { "" }
+        if kind.is_empty() { return "" }
+        if i < e.len() && e.byte(i) == 40u8 { i = close_of(e, i) }
+    }
+    if kind.is_empty() && big { first = tail_of(path); return if first.byte(0) >= 65u8 && first.byte(0) <= 90u8 { head_type(k, path) } else { "" } }
+    kind
+}
+
+fn head_type(k: Known, path: str) -> str {
+    if pick_sym(k, { y => y.kind is .Variant && names(y, path) }) is .Some(y) { y.ret.clone() } else { "" }
+}
+
+/// Whether `y` is a method or field of the type named `t`.
+pub fn has_type(y: Sym, t: str) -> bool {
+    match y.kind {
+        .Method => y.recv == t
+        .Field => tail_of(y.owner) == t
+        _ => false
+    }
+}
+
+/// Type of a local name, from the nearest `name: Type` or `let name = value` above byte `at`.
+fn local_type(k: Known, text: str, at: u64, name: str, deep: u64) -> str {
+    let end = at
+    let left: u64 = 600
+    while left > 0 {
+        left -= 1
+        let start = end
+        while start > 0 && text.byte(start - 1) != 10u8 { start -= 1 }
+        let line = text[start..end].clone()
+        let from = line.len()
+        while from >= name.len() && from > 0 {
+            let p = from - name.len()
+            if std.text.matches_at(line, p, name) && (p == 0 || (!is_word(line.byte(p - 1)) && line.byte(p - 1) != 46u8)) && (from == line.len() || !is_word(line.byte(from))) {
+                let rest = std.text.trim(line[from..line.len()])
+                if rest.starts_with(":") && rest.len() > 1 {
+                    let t = bare_type(rest[1..rest.len()])
+                    // `Row { name: value }` names a field, not a type.
+                    let c: u8 = if t.is_empty() { 0u8 } else { t.byte(0) }
+                    if (c >= 65u8 && c <= 90u8) || is_builtin(t) || t == "slice" { return t }
+                }
+                if rest.starts_with("=") && !rest.starts_with("==") && !rest.starts_with("=>") {
+                    let before = std.text.trim(line[0..p])
+                    if before.ends_with("let") || before.is_empty() {
+                        let t = type_of(k, text, start, rest[1..rest.len()], deep + 1)
+                        if !t.is_empty() { return t }
+                    }
+                }
+            }
+            from -= 1
+        }
+        // A declaration at the left edge starts the function; nothing above it is in reach.
+        if indent_len(line) == 0 && (line.starts_with("fn ") || line.starts_with("pub fn ") || line.starts_with("priv fn ") || line.starts_with("test ")) { return "" }
+        if start == 0 { return "" }
+        end = start - 1
+    }
+    ""
+}
+
+fn is_builtin(t: str) -> bool { for b in BUILTIN { if t == b { return true } }; false }
+
+struct Pool { q: str, items: Vec<Sug> = [], seen: Set<str> }
+
+fn Pool.add(mut p: Pool, word: str, kind: Kind, right: str, sig: str, doc: str, insert: str, extra: i64) {
+    let .Some(n) = fit(word, p.q) else { return }
+    let key = if kind is .Snippet { "$word!" } else { word.clone() }
+    if p.seen.contains(key) { return }
+    let _ = p.seen.insert(key)
+    p.items.push(Sug { word: word.clone(), insert: insert.clone(), kind, right: right.clone(), sig: sig.clone(), doc: doc.clone(), score: n + extra })
+}
+
+fn Pool.sym(mut p: Pool, y: Sym, right: str, call: bool, extra: i64) {
+    let insert = if call && y.kind is .Fn | .Method { if y.args() > 0 { "${y.word}(¦)" } else { "${y.word}()" } }
+        else if y.kind is .Variant && y.sig.len() > y.word.len() {
+            if y.sig.byte(y.word.len()) == 40u8 { "${y.word}(¦)" } else { "${y.word} { ¦ }" }
+        } else { y.word.clone() }
+    p.add(y.word, y.kind, right, y.sig, y.doc, insert, extra)
+}
+
+/// What to offer at byte `at` of `text`. `call` is false when a bracket already follows.
+pub fn suggest(k: Known, text: str, at: u64, call: bool, manual: bool) -> (u64, str, Vec<Sug>) {
+    let from = at
+    while from > 0 && is_word(text.byte(from - 1)) { from -= 1 }
+    let q = text[from..at].clone()
+    let none: (u64, str, Vec<Sug>) = (from, q.clone(), [])
+    if !q.is_empty() && q.byte(0) >= 48u8 && q.byte(0) <= 57u8 { return none }
+    let p = Pool { q: q.clone(), seen: Set.new() }
+    if from > 0 && text.byte(from - 1) == 46u8 {
+        if from > 1 && text.byte(from - 2) == 46u8 { return none }
+        let start = expr_start(text, from - 1)
+        let expr = text[start..from - 1].clone()
+        if expr.is_empty() {
+            // `.Some`: any variant may be meant.
+            for w in ["Some", "None", "Ok", "Err"] { p.add(w, .Variant, if w == "Some" || w == "None" { "Option" } else { "Result" }, w, "", if w == "None" { "None" } else { "$w(¦)" }, 5) }
+            for l in 0..2 { for y in k.list(l) { if y.kind is .Variant { p.sym(y, y.ret, true, 10) } } }
+        } else {
+            let plain = word_end(expr, 0, true) == expr.len()
+            // A local name hides a namespace that is called the same.
+            let t = if expr.byte(0) >= 97u8 || !plain { type_of(k, text, from - 1, expr, 0) } else { "" }
+            if plain && t.is_empty() {
+                // A namespace or a type: list what is declared in it.
+                let deeper = "$expr."
+                for l in 0..3 {
+                    for y in k.list(l) {
+                        if y.owner == expr || y.owner.ends_with(".$expr") {
+                            if y.kind is .Field { continue }
+                            p.sym(y, y.ret, call, if y.kind is .Variant { 60 } else if y.kind is .Fn { 40 } else { 0 })
+                        } else if y.owner.starts_with(deeper) {
+                            let rest = y.owner[deeper.len()..y.owner.len()]
+                            let seg = rest[0..word_end(rest, 0, false)].clone()
+                            if !seg.is_empty() && seg.byte(0) >= 97u8 { p.add(seg, .Module, "", "$expr.$seg", "", seg, 20) }
+                        }
+                    }
+                }
+            }
+            if p.items.is_empty() {
+                if t.is_empty() { t = type_of(k, text, from - 1, expr, 0) }
+                if !t.is_empty() {
+                    for l in 0..3 { for y in k.list(l) { if has_type(y, t) { p.sym(y, if y.ret.is_empty() { t } else { y.ret }, call, if y.kind is .Field { 50 } else { 0 }) } } }
+                    if t.starts_with("u") || t.starts_with("i") || t.starts_with("f") {
+                        for w in ["to_u8", "to_u16", "to_u32", "to_u64", "to_i32", "to_i64", "to_f32", "to_f64"] { p.add(w, .Method, w[3..w.len()].clone(), "$w() -> ${w[3..w.len()].clone()}", "", "$w()", 0) }
+                    }
+                    p.add("clone", .Method, t, "clone() -> $t", "", "clone()", -20)
+                } else if !q.is_empty() || manual {
+                    // Type unknown: offer methods and fields of every type, those of this folder first.
+                    for l in 0..2 { for y in k.list(l) { if y.kind is .Method | .Field { p.sym(y, tail_of(y.owner), call, 30) } } }
+                    for y in k.std { if y.kind is .Method { p.sym(y, y.recv, call, if is_builtin(y.recv) { 20 } else { -40 }) } }
+                }
+            }
+        }
+    } else {
+        if q.is_empty() && !manual { return none }
+        // After `fn ` or `let ` a new name is being made up.
+        let back = std.text.trim(text[if from > 12 { std.text.floor_char_boundary(text, from - 12) } else { 0 }..from])
+        if back.ends_with("namespace") || back == "fn" || back.ends_with(" fn") || back.ends_with("\nfn") || back.ends_with("let") || back.ends_with("struct") || back.ends_with("enum") { return none }
+        for w in k.own { p.add(w.word, .Snippet, w.label, std.text.replace(w.body, STOP, "…"), "", w.body, 30) }
+        for w in SNIPPETS { p.add(w.word, .Snippet, w.label, std.text.replace(w.body, STOP, "…"), "", w.body, 12) }
+        for w in KEYWORDS { p.add(w, .Keyword, "", "", "", w, 10) }
+        for w in BUILTIN { p.add(w, .Type, "", "", "", w, 10) }
+        for y in k.here { if !(y.kind is .Method | .Field | .Variant) { p.sym(y, y.ret, call, 30) } }
+        for y in k.proj { if !(y.kind is .Method | .Field | .Variant) { p.sym(y, y.ret, call, 20) } }
+        p.add("std", .Module, "", "std", "Standardbibliothek von Blood", "std", 15)
+        // Names of this file that no declaration covers: locals, parameters, labels.
+        let i: u64 = 0
+        let n = if text.len() > 400_000 { 400_000 } else { text.len() }
+        let b: [u8] = text
+        while i < n {
+            if !is_word(b[i]) { i += 1; continue }
+            let z = i
+            while z < text.len() && is_word(b[z]) { z += 1 }
+            if z - i > 2 && i != from && b[i] > 57u8 && !q.is_empty() && fold(b[i]) == fold(q.byte(0)) {
+                let far = if i > at { i - at } else { at - i }
+                p.add(text[i..z].clone(), .Word, "", "", "", text[i..z].clone(), if far < 2000 { 12 } else { 2 })
+            }
+            i = z
+        }
+    }
+    let out = std.mem.take(mut p.items)
+    out.sort_by({ (a: Sug, b: Sug) -> Ordering => if a.score == b.score { a.word.cmp(b.word) } else { b.score.cmp(a.score) } })
+    out.truncate(std.num.min(out.len(), 60))
+    (from, q, move out)
+}

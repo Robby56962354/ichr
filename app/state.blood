@@ -1,0 +1,323 @@
+/// The whole editor as data: open files, the folder tree, the palette and the output panel.
+namespace ichr
+
+@derive(Copy, Eq)
+pub enum Cmd {
+    Check, Run, Test, Stop, NextError, Panel, New, OpenFile, OpenFolder, Reopen
+    Save, SaveAs, SaveAll, CloseTab, Undo, Redo, Cut, Copy, CopyPath, Paste
+    Comment, Indent, Outdent, LineUp, LineDown, Duplicate, DeleteLine, Join, Upper, Lower
+    Bigger, Smaller, ResetSize, NextTab, PrevTab, SelectAll, SelectLine, SelectWord, SelectTop
+    SelectBottom, Find, FindNext, FindPrev, ProjectFind, Files, Symbols, Declaration, Goto, Suggest
+    Tree, Reveal, NewIn, FolderIn, Rename, CopyFile, Trash, Palette, About, Quit
+    SelectNext, CursorUp, CursorDown, Split, OtherPane, Minimap, AutoCheck, Styles, Snippets, Looks
+    Terminal, NewTerm, Agents, AgentNote, AgentList, Follow, TermCopy, TermPaste, TermFind, TermShut
+}
+
+pub struct CmdInfo { cmd: Cmd, name: str, keys: str }
+
+pub const COMMANDS: [CmdInfo; 79] = [
+    CmdInfo { cmd: .Terminal, name: "Terminal: Anzeigen oder verstecken", keys: "F4" },
+    CmdInfo { cmd: .NewTerm, name: "Terminal: Neues Terminal", keys: "Umschalt+F4" },
+    CmdInfo { cmd: .Agents, name: "Agent: Starten …", keys: "Strg+Umschalt+A" },
+    CmdInfo { cmd: .Follow, name: "Agent: Geänderte Dateien zeigen an/aus", keys: "" },
+    CmdInfo { cmd: .AgentList, name: "Agent: Eigene Befehle bearbeiten", keys: "" },
+    CmdInfo { cmd: .AgentNote, name: "Agent: Hinweis in AGENTS.md eintragen", keys: "" },
+    CmdInfo { cmd: .TermCopy, name: "Terminal: Kopieren", keys: "Strg+Umschalt+C" },
+    CmdInfo { cmd: .TermPaste, name: "Terminal: Einfügen", keys: "Strg+Umschalt+V" },
+    CmdInfo { cmd: .TermFind, name: "Terminal: Suchen", keys: "Strg+Umschalt+F" },
+    CmdInfo { cmd: .TermShut, name: "Terminal: Schließen", keys: "" },
+    CmdInfo { cmd: .Check, name: "Blood: Prüfen", keys: "F7" },
+    CmdInfo { cmd: .Run, name: "Blood: Starten", keys: "F5" },
+    CmdInfo { cmd: .Test, name: "Blood: Testen", keys: "F6" },
+    CmdInfo { cmd: .Stop, name: "Blood: Stoppen", keys: "Umschalt+F5" },
+    CmdInfo { cmd: .NextError, name: "Blood: Nächster Fehler", keys: "F8" },
+    CmdInfo { cmd: .Panel, name: "Blood: Ausgabe an/aus", keys: "F9" },
+    CmdInfo { cmd: .New, name: "Datei: Neue Datei", keys: "Strg+N" },
+    CmdInfo { cmd: .OpenFile, name: "Datei: Datei öffnen …", keys: "Strg+O" },
+    CmdInfo { cmd: .OpenFolder, name: "Datei: Ordner öffnen …", keys: "Strg+Umschalt+O" },
+    CmdInfo { cmd: .Reopen, name: "Datei: Zuletzt geschlossene öffnen", keys: "Strg+Umschalt+T" },
+    CmdInfo { cmd: .Save, name: "Datei: Speichern", keys: "Strg+S" },
+    CmdInfo { cmd: .SaveAs, name: "Datei: Speichern unter …", keys: "Strg+Umschalt+S" },
+    CmdInfo { cmd: .SaveAll, name: "Datei: Alle speichern", keys: "" },
+    CmdInfo { cmd: .CloseTab, name: "Datei: Tab schließen", keys: "Strg+W" },
+    CmdInfo { cmd: .Undo, name: "Bearbeiten: Rückgängig", keys: "Strg+Z" },
+    CmdInfo { cmd: .Redo, name: "Bearbeiten: Wiederholen", keys: "Strg+Y" },
+    CmdInfo { cmd: .Cut, name: "Bearbeiten: Ausschneiden", keys: "Strg+X" },
+    CmdInfo { cmd: .Copy, name: "Bearbeiten: Kopieren", keys: "Strg+C" },
+    CmdInfo { cmd: .CopyPath, name: "Bearbeiten: Pfad kopieren", keys: "" },
+    CmdInfo { cmd: .Paste, name: "Bearbeiten: Einfügen", keys: "Strg+V" },
+    CmdInfo { cmd: .Comment, name: "Bearbeiten: Kommentar an/aus", keys: "Strg+/" },
+    CmdInfo { cmd: .Indent, name: "Bearbeiten: Einrücken", keys: "Strg+]" },
+    CmdInfo { cmd: .Outdent, name: "Bearbeiten: Ausrücken", keys: "Strg+[" },
+    CmdInfo { cmd: .LineUp, name: "Bearbeiten: Zeile nach oben", keys: "Strg+Hoch" },
+    CmdInfo { cmd: .LineDown, name: "Bearbeiten: Zeile nach unten", keys: "Strg+Runter" },
+    CmdInfo { cmd: .Duplicate, name: "Bearbeiten: Zeilen verdoppeln", keys: "Strg+Umschalt+D" },
+    CmdInfo { cmd: .DeleteLine, name: "Bearbeiten: Zeile löschen", keys: "Strg+Umschalt+K" },
+    CmdInfo { cmd: .Join, name: "Bearbeiten: Zeilen verbinden", keys: "Strg+J" },
+    CmdInfo { cmd: .Upper, name: "Bearbeiten: Großbuchstaben", keys: "Strg+K Strg+U" },
+    CmdInfo { cmd: .Lower, name: "Bearbeiten: Kleinbuchstaben", keys: "Strg+K Strg+L" },
+    CmdInfo { cmd: .Bigger, name: "Ansicht: Schrift größer", keys: "Strg++" },
+    CmdInfo { cmd: .Smaller, name: "Ansicht: Schrift kleiner", keys: "Strg+-" },
+    CmdInfo { cmd: .ResetSize, name: "Ansicht: Schrift zurücksetzen", keys: "Strg+0" },
+    CmdInfo { cmd: .NextTab, name: "Ansicht: Nächster Tab", keys: "Strg+Bild ab" },
+    CmdInfo { cmd: .PrevTab, name: "Ansicht: Vorheriger Tab", keys: "Strg+Bild auf" },
+    CmdInfo { cmd: .SelectAll, name: "Auswahl: Alles auswählen", keys: "Strg+A" },
+    CmdInfo { cmd: .SelectLine, name: "Auswahl: Zeile auswählen", keys: "Strg+L" },
+    CmdInfo { cmd: .SelectWord, name: "Auswahl: Wort auswählen", keys: "" },
+    CmdInfo { cmd: .SelectTop, name: "Auswahl: Bis zum Anfang", keys: "Strg+Umschalt+Pos1" },
+    CmdInfo { cmd: .SelectBottom, name: "Auswahl: Bis zum Ende", keys: "Strg+Umschalt+Ende" },
+    CmdInfo { cmd: .Find, name: "Suchen: In Datei suchen", keys: "Strg+F" },
+    CmdInfo { cmd: .FindNext, name: "Suchen: Weitersuchen", keys: "F3" },
+    CmdInfo { cmd: .FindPrev, name: "Suchen: Rückwärts suchen", keys: "Umschalt+F3" },
+    CmdInfo { cmd: .ProjectFind, name: "Suchen: Im Projekt suchen", keys: "Strg+Umschalt+F" },
+    CmdInfo { cmd: .Files, name: "Suchen: Datei im Projekt", keys: "Strg+P" },
+    CmdInfo { cmd: .Symbols, name: "Suchen: Symbol in Datei", keys: "Strg+R" },
+    CmdInfo { cmd: .Declaration, name: "Suchen: Gehe zur Deklaration", keys: "F12" },
+    CmdInfo { cmd: .Goto, name: "Suchen: Gehe zu Zeile", keys: "Strg+G" },
+    CmdInfo { cmd: .Suggest, name: "Vorschläge: Anzeigen", keys: "Strg+Leertaste" },
+    CmdInfo { cmd: .Tree, name: "Dateibaum: An/aus", keys: "Strg+B" },
+    CmdInfo { cmd: .Reveal, name: "Dateibaum: Aktive Datei zeigen", keys: "Strg+Umschalt+B" },
+    CmdInfo { cmd: .NewIn, name: "Dateibaum: Neue Datei", keys: "" },
+    CmdInfo { cmd: .FolderIn, name: "Dateibaum: Neuer Ordner", keys: "" },
+    CmdInfo { cmd: .Rename, name: "Dateibaum: Umbenennen", keys: "F2" },
+    CmdInfo { cmd: .CopyFile, name: "Dateibaum: Duplizieren", keys: "" },
+    CmdInfo { cmd: .Trash, name: "Dateibaum: In den Papierkorb", keys: "" },
+    CmdInfo { cmd: .Palette, name: "Befehlspalette: Anzeigen", keys: "Strg+Umschalt+P" },
+    CmdInfo { cmd: .About, name: "Hilfe: Über Ichr", keys: "" },
+    CmdInfo { cmd: .Quit, name: "Programm: Beenden", keys: "Strg+Q" },
+    CmdInfo { cmd: .SelectNext, name: "Auswahl: Nächstes gleiches Wort dazu", keys: "Strg+D" },
+    CmdInfo { cmd: .CursorUp, name: "Auswahl: Cursor darüber", keys: "Alt+Umschalt+Hoch" },
+    CmdInfo { cmd: .CursorDown, name: "Auswahl: Cursor darunter", keys: "Alt+Umschalt+Runter" },
+    CmdInfo { cmd: .Split, name: "Ansicht: Teilen oder vereinen", keys: "Strg+K Strg+R" },
+    CmdInfo { cmd: .OtherPane, name: "Ansicht: Andere Hälfte", keys: "Strg+K Strg+N" },
+    CmdInfo { cmd: .Minimap, name: "Ansicht: Minimap an/aus", keys: "" },
+    CmdInfo { cmd: .AutoCheck, name: "Blood: Prüfen beim Speichern an/aus", keys: "" },
+    CmdInfo { cmd: .Styles, name: "Einstellungen: Eigene Farben", keys: "" },
+    CmdInfo { cmd: .Snippets, name: "Einstellungen: Eigene Bausteine", keys: "" },
+    CmdInfo { cmd: .Looks, name: "Einstellungen: Stil wählen", keys: "" },
+]
+
+pub fn keys_of(c: Cmd) -> str { for i in COMMANDS { if i.cmd == c { return i.keys.clone() } }; "" }
+
+/// One line of a menu; a row without a command is a separator.
+pub struct Row { label: str = "", cmd: Option<Cmd> = .None }
+
+pub const MENUS: [str; 7] = ["Datei", "Bearbeiten", "Ansicht", "Auswahl", "Suchen", "Pakete", "Hilfe"]
+/// Right-click menus, numbered after the menu bar's.
+pub const MENU_CODE: u64 = 10
+pub const MENU_TREE: u64 = 11
+pub const MENU_TERM: u64 = 12
+
+fn rows(list: [(str, Cmd)]) -> Vec<Row> {
+    // An empty label asks for a separator above the entry that follows.
+    let out: Vec<Row> = []
+    for r in list {
+        if r.0.starts_with("-") { out.push(Row {}); out.push(Row { label: r.0[1..r.0.len()].clone(), cmd: .Some(r.1) }) }
+        else { out.push(Row { label: r.0.clone(), cmd: .Some(r.1) }) }
+    }
+    out
+}
+
+/// The menus.
+pub fn menu_rows(i: u64) -> Vec<Row> {
+    match i {
+        0 => rows([("Neue Datei", .New), ("Datei öffnen …", .OpenFile), ("Ordner öffnen …", .OpenFolder), ("Zuletzt geschlossene öffnen", .Reopen)
+            ("-Speichern", .Save), ("Speichern unter …", .SaveAs), ("Alle speichern", .SaveAll), ("-Tab schließen", .CloseTab), ("-Beenden", .Quit)])
+        1 => rows([("Rückgängig", .Undo), ("Wiederholen", .Redo), ("-Ausschneiden", .Cut), ("Kopieren", .Copy), ("Pfad kopieren", .CopyPath), ("Einfügen", .Paste), ("Alles auswählen", .SelectAll)
+            ("-Kommentar an/aus", .Comment), ("Einrücken", .Indent), ("Ausrücken", .Outdent), ("Zeile nach oben", .LineUp), ("Zeile nach unten", .LineDown), ("Zeilen verdoppeln", .Duplicate), ("Zeile löschen", .DeleteLine), ("Zeilen verbinden", .Join)
+            ("-Großbuchstaben", .Upper), ("Kleinbuchstaben", .Lower), ("-Stil wählen …", .Looks), ("Eigene Farben …", .Styles), ("Eigene Bausteine …", .Snippets)])
+        2 => rows([("Schrift größer", .Bigger), ("Schrift kleiner", .Smaller), ("Schrift zurücksetzen", .ResetSize), ("-Dateibaum an/aus", .Tree), ("Ausgabe an/aus", .Panel), ("Minimap an/aus", .Minimap), ("-Teilen oder vereinen", .Split), ("Andere Hälfte", .OtherPane), ("-Nächster Tab", .NextTab), ("Vorheriger Tab", .PrevTab)])
+        3 => rows([("Nächstes gleiches Wort dazu", .SelectNext), ("Cursor darüber", .CursorUp), ("Cursor darunter", .CursorDown), ("-Bis zum Anfang", .SelectTop), ("Bis zum Ende", .SelectBottom), ("-Zeile auswählen", .SelectLine), ("Wort auswählen", .SelectWord), ("Alles auswählen", .SelectAll)])
+        4 => rows([("In Datei suchen", .Find), ("Weitersuchen", .FindNext), ("Rückwärts suchen", .FindPrev), ("-Im Projekt suchen", .ProjectFind), ("Datei im Projekt …", .Files), ("-Symbol in Datei …", .Symbols), ("Gehe zur Deklaration", .Declaration), ("Gehe zu Zeile …", .Goto)])
+        5 => rows([("Blood: Prüfen", .Check), ("Blood: Starten", .Run), ("Blood: Testen", .Test), ("Blood: Stoppen", .Stop), ("Blood: Nächster Fehler", .NextError), ("Blood: Prüfen beim Speichern an/aus", .AutoCheck), ("-Terminal an/aus", .Terminal), ("Neues Terminal", .NewTerm), ("Agent starten …", .Agents), ("Änderungen des Agenten zeigen an/aus", .Follow), ("Hinweis für Agenten in AGENTS.md", .AgentNote), ("-Vorschläge anzeigen", .Suggest), ("-Dateibaum: Aktive Datei zeigen", .Reveal), ("-Befehlspalette", .Palette)])
+        6 => rows([("Befehlspalette", .Palette), ("-Über Ichr", .About)])
+        MENU_TERM => rows([("Kopieren", .TermCopy), ("Einfügen", .TermPaste), ("Suchen", .TermFind), ("-Neues Terminal", .NewTerm), ("Agent starten …", .Agents), ("-Terminal schließen", .TermShut)])
+        MENU_TREE => rows([("Neue Datei", .NewIn), ("Neuer Ordner", .FolderIn), ("-Umbenennen", .Rename), ("Duplizieren", .CopyFile), ("In den Papierkorb", .Trash), ("-Pfad kopieren", .CopyPath)])
+        _ => rows([("Rückgängig", .Undo), ("Wiederholen", .Redo), ("-Ausschneiden", .Cut), ("Kopieren", .Copy), ("Einfügen", .Paste), ("Alles auswählen", .SelectAll), ("-Gehe zur Deklaration", .Declaration), ("Kommentar an/aus", .Comment)])
+    }
+}
+
+pub struct Menu { which: u64, at: Option<u64> = .None, x: f32 = 0.0, y: f32 = 0.0 }
+
+/// What a palette row does when picked.
+pub enum Act { Cmd(Cmd), Open(str), Folder(str), SaveTo(str), Goto(u64), SaveClose, DropClose, SaveQuit, DropQuit, Cancel, At { path: str, line: u64 }, Create(str), CreateDir(str), RenameTo(str), CopyTo(str), TrashIt, Search(str), Agent { line: str, name: str, fresh: bool }, TakeMine, TakeTheirs }
+
+pub struct Item { label: str, hint: str = "", act: Act }
+
+@derive(Copy, Eq)
+pub enum Ask { None, Commands, Files, OpenFile, Goto, SaveAs, Folder, Close, Quit, Symbols, NewFile, NewFolder, Rename, CopyFile, Trash, Project, About, Agents, Clash }
+
+pub struct Node { path: str, name: str, depth: u64, dir: bool, open: bool = false }
+
+/// One place the compiler pointed at. `line` and `col` count from 1.
+pub struct Diag { path: str, line: u64, col: u64, text: str }
+
+pub struct State {
+    root: str
+    nodes: Vec<Node> = []
+    tabs: Vec<Buffer> = []
+    active: u64 = 0
+    ask: Ask = .None
+    query: str = ""
+    items: Vec<Item> = []
+    pick: u64 = 0
+    files: Vec<str> = []
+    finding: bool = false
+    find: str = ""
+    with: str = ""
+    tree: bool = true
+    panel: bool = false
+    out: Vec<str> = []
+    diags: Vec<Diag> = []
+    diag_at: u64 = 0
+    job: str = ""
+    job_pid: u64 = 0
+    job_dir: str = ""
+    job_n: u64 = 0
+    note: str = ""
+    /// The note reports a problem, so it is drawn in red.
+    alarm: bool = false
+    /// What to go on with once a file without a name has been saved.
+    then: Option<Cmd> = .None
+    look: Look = .Black
+    /// The start screen that asks for the look is showing.
+    choosing: bool = true
+    /// Show it at every start.
+    ask_look: bool = true
+    paints: Vec<Paint> = []
+    minimap: bool = true
+    /// Check with the compiler after every save.
+    auto: bool = true
+    /// The tab in the other pane, on which side the focus is, and the other pane's scroll when both show one file.
+    side: Option<u64> = .None
+    right: bool = false
+    side_top: u64 = 0
+    /// Files Git sees as new (true) or changed.
+    touched: Vec<(str, bool)> = []
+    /// The declaration the caret is in, as `State.run`.
+    trail: str = ""
+    /// Path, revision and line count that `look_around` last saw.
+    seen_path: str = "?"
+    seen_rev: u64 = 0
+    seen_lines: u64 = 0
+    quiet: bool = false
+    size: f32 = 14.0
+    known: Known
+    comp: Comp
+    /// Places of a snippet still to fill in, counted from the end of the text.
+    stops: Vec<u64> = []
+    menu: Option<Menu> = .None
+    /// The tree entry that tree commands act on.
+    picked: str = ""
+    root_open: bool = true
+    branch: str = ""
+    closed: Vec<str> = []
+    /// Ctrl+K was pressed and the second key is awaited.
+    prefix: bool = false
+    hits: Vec<Diag> = []
+    hit_text: str = ""
+    show_hits: bool = false
+    exact: bool = false
+    whole: bool = false
+    terms: Vec<Term> = []
+    /// The terminal showing in the dock; `.None` shows the output.
+    term_at: Option<u64> = .None
+    term_n: u64 = 0
+    /// Font for bold text in terminals.
+    bold: u8 = ui.FACE_MONO
+    /// Keys go to the terminal rather than to the text.
+    in_term: bool = false
+    dock_h: f32 = 260.0
+    win_w: f32 = 1180.0
+    win_h: f32 = 760.0
+    cell: ui.terminal.CellMetrics
+    fit_w: f32 = 0.0
+    fit_h: f32 = 0.0
+    fit_id: u64 = 0
+    now: u64 = 0
+    disk_at: u64 = 0
+    /// When a terminal last wrote something.
+    busy_at: u64 = 0
+    post: str = ""
+    /// Open what an agent changes.
+    follow: bool = true
+    seen_files: Map<str, i64>
+    seen_root: str = ""
+    drag: bool = false
+    quit: bool = false
+    rows: u64 = 30
+    cols: u64 = 80
+}
+
+/// Where a finished command line points: `--> path:line:col`.
+pub fn parse_arrow(line: str) -> Option<(str, u64, u64)> {
+    let t = std.text.trim_view(line)
+    if !t.starts_with("--> ") { return .None }
+    let spot: str = t[4..t.len()].clone()
+    let parts = spot.split(":")
+    let n = parts.len()
+    if n < 3 { return .None }
+    let l = std.num.parse_u64(parts[n - 2]) ?? 0
+    let c = std.num.parse_u64(parts[n - 1]) ?? 0
+    if l == 0 || c == 0 { return .None }
+    let path = parts[0].clone()
+    for i in 1..n - 2 { path.push(":"); path.push(parts[i]) }
+    .Some((path, l, c))
+}
+
+/// Reads diagnostics out of `blood` output; the line above an arrow is its message.
+pub fn parse_diags(lines: Vec<str>, root: str) -> Vec<Diag> {
+    let found: Vec<Diag> = []
+    let said = ""
+    for line in lines {
+        if parse_arrow(line) is .Some(hit) {
+            let (path, l, c) = hit
+            let full = if path.starts_with("/") { path.clone() } else { std.path.normalize(join_path(root, path)) }
+            found.push(Diag { path: full, line: l, col: c, text: said.clone() })
+        } else if !std.text.trim_view(line).is_empty() { said = line.clone() }
+    }
+    found
+}
+
+/// Subsequence score for the palette: higher is better, `.None` when `q` does not fit.
+pub fn score(text: str, q: str) -> Option<i64> {
+    let total: i64 = 0
+    let at: u64 = 0
+    let run: i64 = 0
+    for i in 0..q.len() {
+        let c = fold(q.byte(i))
+        if c == 32u8 { run = 0; continue }
+        let start = at
+        while at < text.len() && fold(text.byte(at)) != c { at += 1 }
+        if at == text.len() { return .None }
+        run = if at == start && i > 0 { run + 1 } else { 0 }
+        let head = at == 0 || !is_word(text.byte(at - 1)) || text.byte(at - 1) == 95u8
+        total += 1 + run * 4 + (if head { 6 } else { 0 })
+        at += 1
+    }
+    .Some(total * 100 - text.len().to_i64())
+}
+
+/// Best matches first, at most `cap`.
+pub fn rank(names: Vec<str>, q: str, cap: u64) -> Vec<u64> {
+    let hits: Vec<(i64, u64)> = []
+    for i in 0..names.len() {
+        if score(names[i], q) is .Some(s) { hits.push((s, i)) }
+    }
+    if !q.is_empty() { hits.sort_by({ (a: (i64, u64), b: (i64, u64)) -> Ordering => b.0.cmp(a.0) }) }
+    let out: Vec<u64> = []
+    for h in hits { if out.len() < cap { out.push(h.1) } }
+    out
+}
+
+pub fn State.dirty_count(s: State) -> u64 {
+    let n: u64 = 0
+    for t in s.tabs { if t.dirty { n += 1 } }
+    n
+}
+
+/// Path as shown to people: relative to the open folder when inside it.
+pub fn State.shown(s: State, path: str) -> str {
+    let n = s.root.len()
+    if path.len() > n + 1 && path.starts_with(s.root) && path.byte(n) == 47u8 { path[n + 1..path.len()].clone() } else { path.clone() }
+}

@@ -1,0 +1,1090 @@
+/// Draws the state. Reads only; every change goes through a `Msg`.
+namespace ichr
+
+pub const TREE_W: f32 = 248.0
+const MENU_H: f32 = 30.0
+const TABS_H: f32 = 36.0
+const STATUS_H: f32 = 30.0
+const FIND_H: f32 = 112.0
+const MINI_W: f32 = 92.0
+/// Tabs above the terminal, with the edge that sets its height.
+pub const DOCK_HEAD: f32 = 39.0
+const CMD: ui.Mods = ui.Mods { cmd: true }
+const CMD_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+
+/// Text grid of the code area, shared by drawing and by turning the pointer into a position.
+@derive(Copy)
+struct Grid { cw: f32, lh: f32, gutter: f32, w: f32, h: f32, rows: u64, cols: u64, top: u64, left: u64 }
+
+fn Grid.cell(g: Grid, x: f32, y: f32) -> (u64, u64) {
+    let row = std.num.max(y, 0.0) / g.lh
+    let col = std.num.max(x - g.gutter, 0.0) / g.cw + 0.5
+    (g.top + row.to_u64(), g.left + col.to_u64())
+}
+
+fn Grid.of(b: Buffer, top: u64, size: f32, w: f32, h: f32, mut v: ui.View<Msg>) -> Grid {
+    let cw = v.measure_text("0000000000", mono(size)) / 10.0
+    let lh = std.num.max((size * 1.5).round(), 12.0)
+    let gutter = (digits(b.lines()) + 4).to_f32() * cw
+    Grid { cw, lh, gutter, w, h, top, left: b.left
+        rows: std.num.max((h / lh).to_u64(), 1), cols: std.num.max(((w - gutter) / cw).to_u64(), 1) }
+}
+
+/// Face slots that `main` fills with the bundled Rajdhani.
+pub const FACE_TEXT: u8 = ui.FACE_USER
+pub const FACE_HEAD: u8 = ui.FACE_USER + 1u8
+/// Octicons, the icon font.
+/// Bold text in the terminal.
+pub const FACE_BOLD: u8 = ui.FACE_USER + 3u8
+pub const FACE_ICON: u8 = ui.FACE_USER + 2u8
+const I_RIGHT: str = "\u{f078}"
+const I_DOWN: str = "\u{f0a3}"
+const I_DIR: str = "\u{f016}"
+const I_REPO: str = "\u{f001}"
+const I_CODE: str = "\u{f010}"
+const I_TEXT: str = "\u{f011}"
+const I_BOOK: str = "\u{f007}"
+const I_MEDIA: str = "\u{f012}"
+const I_X: str = "\u{f081}"
+const I_DOT: str = "\u{f052}"
+const I_TERM: str = "\u{f0c8}"
+const I_AGENT: str = "\u{f09d}"
+const I_BRANCH: str = "\u{f020}"
+
+/// Interface text: Rajdhani, or for the plain looks the system font, which runs larger.
+fn Palette.text(p: Palette, size: f32) -> ui.Font { if p.plain { ui.Font.sized(size - 2.0, ui.FACE_REGULAR) } else { ui.Font.sized(size, FACE_TEXT) } }
+fn Palette.head(p: Palette, size: f32) -> ui.Font { if p.plain { ui.Font.sized(size - 4.0, ui.FACE_SEMIBOLD) } else { ui.Font.sized(size, FACE_HEAD) } }
+fn icon_font(size: f32) -> ui.Font { ui.Font.sized(size, FACE_ICON) }
+fn mono(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_MONO) }
+
+fn digits(n: u64) -> u64 { let d: u64 = 1; let r = n; while r >= 10 { r /= 10; d += 1 }; d }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = Palette.of(s.look, s.paints)
+    let root = v.style(ui.Style { bg: .Some(p.bg), color: .Some(p.fg), font: p.text(15.0) })
+    let w = v.width()
+    let h = v.height()
+    let ox = if s.tree { TREE_W + 1.0 } else { 0.0 }
+    let cw = std.num.max(w - ox, 80.0)
+    let used = MENU_H + TABS_H + STATUS_H + 1.0 + (if s.finding { FIND_H } else { 0.0 }) + (if s.panel { s.dock() } else { 0.0 })
+    let ch = std.num.max(h - used, 40.0)
+    if s.choosing { start_screen(s, p, w, h, mut v); return }
+    let half = if s.side is .Some(k) { k < s.tabs.len() && s.active < s.tabs.len() } else { false }
+    let pane = if half { ((cw - 1.0) / 2.0).floor() } else { cw }
+    let mini = if s.minimap && pane > 420.0 { MINI_W } else { 0.0 }
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        shortcuts(s, mut v)
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            menu_bar(s, p, mut v)
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                if s.tree { tree(s, p, mut v) }
+                v.col("center", ui.Box { h: .Fill }) { mut v =>
+                    tabs(s, p, cw, mut v)
+                    v.row("panes", ui.Box { h: .Fixed(ch) }) { mut v =>
+                        if s.active >= s.tabs.len() { welcome(p, ch, mut v) }
+                        else {
+                            let b = s.tabs[s.active]
+                            if half && s.right { if s.side is .Some(k) { other(s, k, p, pane, mini, ch, mut v) } }
+                            code(s, b, b.top, true, p, pane - mini, ch, mut v)
+                            if mini > 0.0 { minimap(b, b.top, true, p, ch, s.size, mut v) }
+                            if half && !s.right { if s.side is .Some(k) { other(s, k, p, pane, mini, ch, mut v) } }
+                        }
+                    }
+                    if s.finding { finder(s, p, mut v) }
+                    if s.panel { panel(s, p, mut v) }
+                }
+            }
+            status(s, p, mut v)
+        }
+        if s.comp.open && s.active < s.tabs.len() { suggestions(s, s.tabs[s.active], p, ox + (if half && s.right { pane + 1.0 } else { 0.0 }), MENU_H + TABS_H, pane - mini, ch, h, mut v) }
+        if s.menu is .Some(m) { drop_menu(m, p, w, h, mut v) }
+        if !(s.ask is .None) { palette(s, p, w, mut v) }
+    }
+}
+
+/// The pane without the focus; a press there takes the focus over.
+fn other(s: State, k: u64, p: Palette, pane: f32, mini: f32, h: f32, mut v: ui.View<Msg>) {
+    let edge = v.style(ui.Style { bg: .Some(p.border) })
+    let b = s.tabs[k]
+    let top = if k == s.active { s.side_top } else { b.top }
+    if !s.right { v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge }) }
+    code(s, b, top, false, p, pane - mini, h, mut v)
+    if mini > 0.0 { minimap(b, top, false, p, h, s.size, mut v) }
+    if s.right { v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge }) }
+}
+
+/// The whole file in small, two points a line, with the visible part lit.
+fn minimap(b: Buffer, top: u64, live: bool, p: Palette, h: f32, size: f32, mut v: ui.View<Msg>) {
+    let lh = std.num.max((size * 1.5).round(), 12.0)
+    let rows = std.num.max((h / lh).to_u64(), 1)
+    let fit = (h / 2.0).to_u64()
+    let total = b.lines()
+    // A file longer than the strip scrolls along with the text.
+    let last = if total > rows { total - rows } else { 1 }
+    let from = if total > fit { (total - fit) * std.num.min(top, last) / last } else { 0 }
+    let bg = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
+    v.stack(if live { "mini" } else { "mini2" }, ui.Box { w: .Fixed(MINI_W), h: .Fixed(h), style: bg }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: (top - std.num.min(from, top)).to_f32() * 2.0, w: MINI_W, h: rows.to_f32() * 2.0 }, fill: p.pick })
+        let spans: Vec<syntax.Span> = []
+        for r in 0..std.num.min(fit, total - std.num.min(from, total)) {
+            let i = from + r
+            if i >= b.lex.len() { break }
+            let line = b.line(i)
+            let y = r.to_f32() * 2.0
+            if i < b.marks.len() && !(b.marks[i] is .Same) {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: 2.0, h: 2.0 }, fill: mark_ink(b.marks[i], p) })
+            }
+            if line.is_empty() || line.len() > 2_000 { continue }
+            let lx = b.lex[i]
+            syntax.lex_line(mut lx, line, mut spans)
+            for sp in spans {
+                if sp.tone is .Space || sp.start >= 88 { continue }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 4.0 + sp.start.to_f32(), y, w: (std.num.min(sp.end, 88) - sp.start).to_f32(), h: 1.0 }, fill: p.ink(sp.tone) })
+            }
+        }
+    }
+    if live { v.on_input { move e =>
+        let line = from + (std.num.max(e.y, 0.0) / 2.0).to_u64()
+        match e.kind {
+            .Down { button, .. } => if button is .Left { .Send(.Mini(line)) } else { .Pass }
+            .Wheel { dy, precise, .. } => .Send(.Wheel { down: lines_of(dy / lh * (if precise { 1.0 } else { 3.0 })), right: 0, rows })
+            _ => .Pass
+        }
+    } }
+}
+
+fn mark_ink(m: Mark, p: Palette) -> ui.Color { match m { .Added => p.added, .Cut => p.prop, _ => p.changed } }
+
+/// Asks which look to use, with a small preview of each.
+fn start_screen(s: State, p: Palette, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(p.bg), color: .Some(p.fg), font: p.text(15.0) })
+    let big = v.style(ui.Style { color: .Some(p.accent), font: p.head(36.0) })
+    let sub = v.style(ui.Style { color: .Some(p.fg), font: p.text(17.0) })
+    let dim = v.style(ui.Style { color: .Some(p.dim), font: p.text(15.0) })
+    let card_w = std.num.clamp((w - 100.0) / 4.0, 150.0, 240.0)
+    let at: u64 = 0
+    for i in 0..LOOKS.len() { if LOOKS[i] == s.look { at = i } }
+    v.col("root", ui.Box { h: .Fixed(h), align: .Center, justify: .Center, gap: 14.0, style: root }) { mut v =>
+        for i in 0..LOOKS.len() { v.key(.Char { ch: 49u32 + i.to_u32() }, ui.Mods {}, .LookTake(.Some(LOOKS[i]))) }
+        v.key(.Right, ui.Mods {}, .LookAt(LOOKS[(at + 1) % LOOKS.len()]))
+        v.key(.Left, ui.Mods {}, .LookAt(LOOKS[(at + LOOKS.len() - 1) % LOOKS.len()]))
+        v.key(.Enter, ui.Mods {}, .LookTake(.None))
+        v.key(.Escape, ui.Mods {}, .LookTake(.None))
+        v.key(.Space, ui.Mods {}, .LookAsk)
+        v.key(.Char { ch: 113u32 }, CMD, .Close)
+        v.text("title", "Ichr", big)
+        v.text("sub", "Welchen Stil möchtest du?", sub)
+        v.row("cards", ui.Box { w: .Hug, h: .Hug, gap: 16.0, pad: ui.Insets { top: 14.0, bottom: 14.0 } }) { mut v =>
+            for i in 0..LOOKS.len() {
+                let l = LOOKS[i]
+                let q = Palette.of(l, s.paints)
+                let on = i == at
+                let frame = v.style(ui.Style { bg: .Some(q.bg), border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { p.accent } else { p.border }), clip_children: true, pad: ui.Insets.all(2.0) })
+                let name = v.style(ui.Style { color: .Some(if on { p.bright } else { p.fg }), font: p.text(16.0) })
+                v.col_ix(i, ui.Box { w: .Fixed(card_w), h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.on_click(.LookTake(.Some(l)))
+                    v.row("pic", ui.Box { w: .Fixed(card_w), h: .Fixed(150.0), style: frame }) { mut v => preview(q, card_w - 4.0, mut v) }
+                    v.text("n", "${i + 1}  ${l.name()}", name)
+                }
+            }
+        }
+        v.row("ask", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.on_click(.LookAsk)
+            let tick = v.style(ui.Style { bg: .Some(if s.ask_look { p.accent } else { p.bg }), border_w: 1.0, border: .Some(p.dim) })
+            v.rect("tick", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: tick })
+            v.text("t", "Bei jedem Start fragen", dim)
+        }
+        v.text("keys", "Pfeiltasten und Eingabe, 1 bis 4 oder Mausklick. Später änderbar unter Bearbeiten, Stil wählen.", dim)
+    }
+}
+
+/// A tiny editor window in the colours of `q`.
+fn preview(q: Palette, w: f32, mut v: ui.View<Msg>) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: w * 0.3, h: 146.0 }, fill: q.side })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 16.0 }, fill: q.side })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w * 0.3, y: 0.0, w: 1.0, h: 146.0 }, fill: q.border })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 16.0, w, h: 1.0 }, fill: q.border })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w * 0.3, y: 0.0, w: 2.0, h: 16.0 }, fill: q.accent })
+    for i in 0..5 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 9.0, y: 27.0 + i.to_f32() * 13.0, w: w * (if i % 2 == 0 { 0.18 } else { 0.13 }), h: 4.0 }, fill: if i == 1 { q.bright } else { q.dim } }) }
+    let x = w * 0.3 + 12.0
+    let u = w * 0.7 / 100.0
+    // (line, start, length, colour)
+    let ink = [q.keyword, q.func, q.string, q.fg, q.kind, q.number]
+    for b in [(0u64, 0u64, 16u64, 0u64), (0, 20, 26, 1), (0, 50, 10, 3), (1, 8, 14, 0), (1, 26, 38, 2), (2, 8, 22, 4), (2, 34, 12, 3), (2, 50, 10, 5), (3, 8, 18, 1), (3, 30, 32, 2), (4, 0, 5, 3), (6, 0, 14, 0), (6, 18, 24, 1), (7, 8, 40, 2)] {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + b.1.to_f32() * u, y: 28.0 + b.0.to_f32() * 13.0, w: b.2.to_f32() * u, h: 5.0 }, fill: ink[b.3] })
+    }
+}
+
+/// Width of each name in the menu bar, padding included.
+fn title_w(i: u64, p: Palette, mut v: ui.View<Msg>) -> f32 { (v.measure_text(MENUS[i], p.text(15.0)) + 20.0).round() }
+
+fn menu_bar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(p.side) })
+    let off = v.style(ui.Style { hover_bg: .Some(p.pick) })
+    let on = v.style(ui.Style { bg: .Some(p.pick) })
+    let text = v.style(ui.Style { color: .Some(p.fg), font: p.text(15.0) })
+    let edge = v.style(ui.Style { bg: .Some(p.border) })
+    let open: Option<u64> = if s.menu is .Some(m) { .Some(m.which) } else { .None }
+    v.row("menus", ui.Box { h: .Fixed(MENU_H - 1.0), style: bar }) { mut v =>
+        for i in 0..MENUS.len() {
+            let live = open is .Some(k) && k == i
+            let w = title_w(i, p, mut v)
+            v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fill, align: .Center, justify: .Center, style: if live { on } else { off } }) { mut v =>
+                v.on_click(.Menu(if live { .None } else { .Some(i) }))
+                v.text("t", MENUS[i], text)
+            }
+            // With one menu open, pointing at another opens that one.
+            let hop = open is .Some(k) && k != i && k < MENUS.len()
+            v.on_input { move e => if hop && e.kind is .Move { .Send(.Menu(.Some(i))) } else { .Pass } }
+        }
+    }
+    v.rect("menuline", ui.Box { h: .Fixed(1.0), style: edge })
+}
+
+const ROW_H: f32 = 27.0
+
+fn drop_menu(m: Menu, p: Palette, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let list = menu_rows(m.which)
+    let box_w: f32 = 290.0
+    let x = m.x
+    let y = m.y
+    let tall: f32 = 10.0
+    for r in list { tall += if r.cmd is .None { 9.0 } else { ROW_H } }
+    if m.which < MENUS.len() {
+        x = 0.0
+        y = MENU_H
+        for i in 0..m.which { x += title_w(i, p, mut v) }
+    } else if y + tall > h { y = std.num.max(h - tall, 0.0) }
+    if x + box_w > w { x = std.num.max(w - box_w, 0.0) }
+    let boxed = v.style(ui.Style { bg: .Some(p.side), border_w: 1.0, border: .Some(p.border), overlay: true })
+    let on = v.style(ui.Style { bg: .Some(p.pick) })
+    let line = v.style(ui.Style { bg: .Some(p.border) })
+    let text = v.style(ui.Style { color: .Some(p.bright), font: p.text(15.0) })
+    let dim = v.style(ui.Style { color: .Some(p.dim), font: p.text(14.0) })
+    let clear = v.style(ui.Style { overlay: true })
+    v.col("away", ui.Box { h: .Fill, pad: ui.Insets { top: MENU_H } }) { mut v =>
+        v.stack("a", ui.Box { h: .Fill, style: clear }) { mut v => v.on_click(.Menu(.None)) }
+    }
+    v.row("menu", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.col("box", ui.Box { w: .Fixed(box_w), pad: ui.Insets { top: 5.0, bottom: 5.0 }, style: boxed }) { mut v =>
+            for i in 0..list.len() {
+                let r = list[i]
+                if r.cmd is .Some(c) {
+                    let live = m.at is .Some(k) && k == i
+                    v.row_ix(i, ui.Box { h: .Fixed(ROW_H), align: .Center, pad: ui.Insets { left: 14.0, right: 14.0 }, style: if live { on } else { ui.StyleId.none() } }) { mut v =>
+                        v.on_click(.RowPick(i))
+                        v.text("l", r.label, text)
+                        v.space()
+                        v.text("k", keys_of(c), dim)
+                    }
+                    v.on_input { move e => if e.kind is .Move && !live { .Send(.RowAt(i)) } else { .Pass } }
+                } else {
+                    v.col_ix(i, ui.Box { h: .Fixed(9.0), justify: .Center }) { mut v => v.rect("r", ui.Box { h: .Fixed(1.0), style: line }) }
+                }
+            }
+        }
+    }
+}
+
+/// Letter and colour in front of a suggestion.
+fn badge(k: Kind, p: Palette) -> (str, ui.Color) {
+    match k {
+        .Fn => ("f", p.func), .Method => ("m", p.func), .Type => ("t", p.kind), .Variant => ("e", p.number), .Field => ("p", p.prop)
+        .Const => ("c", p.number), .Module => ("n", p.string), .Keyword => ("k", p.keyword), .Snippet => ("s", p.string), .Word => ("w", p.op)
+    }
+}
+
+/// Breaks `text` at spaces into at most `most` lines of `cols` characters.
+fn wrapped(text: str, cols: u64, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for w in std.text.replace(std.text.replace(text, "[[", ""), "]]", "").split(" ") {
+        let more = if line.is_empty() { w.clone() } else { "$line $w" }
+        if std.text.char_count(more) > cols && !line.is_empty() {
+            if out.len() + 1 == most { out.push("$line …"); return out }
+            out.push(line.clone())
+            line = w.clone()
+        } else { line = more }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+const COMP_ROW: f32 = 26.0
+
+fn suggestions(s: State, b: Buffer, p: Palette, ox: f32, oy: f32, w: f32, h: f32, full_h: f32, mut v: ui.View<Msg>) {
+    let g = Grid.of(b, b.top, s.size, w, h, mut v)
+    let font = mono(13.0)
+    let small = mono(11.5)
+    let cw = v.measure_text("0000000000", font) / 10.0
+    let sw = v.measure_text("0000000000", small) / 10.0
+    let from = if s.comp.pick >= 10 { s.comp.pick - 9 } else { 0 }
+    let to = std.num.min(from + 10, s.comp.items.len())
+    let width: f32 = 300.0
+    for i in from..to {
+        let it = s.comp.items[i]
+        width = std.num.max(width, 26.0 + 30.0 + std.text.char_count(it.word).to_f32() * cw + std.text.char_count(it.right).to_f32() * sw + 24.0)
+    }
+    width = std.num.min(width, 560.0)
+    let now = s.comp.items[s.comp.pick]
+    let about: Vec<(str, bool)> = []
+    if !(now.kind is .Snippet) { for l in wrapped(now.sig, ((width - 20.0) / sw).to_u64(), 3) { about.push((l.clone(), true)) } }
+    for l in wrapped(now.doc, ((width - 20.0) / 6.2).to_u64(), 4) { about.push((l.clone(), false)) }
+    let tall = (to - from).to_f32() * COMP_ROW + (if about.is_empty() { 0.0 } else { about.len().to_f32() * 18.0 + 12.0 }) + 2.0
+    let (line, _) = b.pos(b.caret)
+    let (_, col) = b.pos(s.comp.from)
+    if line < g.top { return }
+    let x = ox + g.gutter + (if col > g.left { col - g.left } else { 0 }).to_f32() * g.cw - 30.0
+    let y = oy + (line - g.top + 1).to_f32() * g.lh + 2.0
+    // No room below the line: open above it.
+    if y + tall > full_h - STATUS_H && y - g.lh - tall > MENU_H { y = y - g.lh - tall - 4.0 }
+    x = std.num.max(std.num.min(x, ox + w - width - 4.0), 0.0)
+    let boxed = v.style(ui.Style { bg: .Some(p.side), border_w: 1.0, border: .Some(p.border), clip_children: true, overlay: true })
+    let on = v.style(ui.Style { bg: .Some(p.pick) })
+    let off = v.style(ui.Style { hover_bg: .Some(p.hover) })
+    let word = v.style(ui.Style { color: .Some(p.fg), font })
+    let hit = v.style(ui.Style { color: .Some(p.accent), font })
+    let right = v.style(ui.Style { color: .Some(p.dim), font: small })
+    let desc = v.style(ui.Style { bg: .Some(p.raised), pad: ui.Insets { left: 9.0, top: 6.0, right: 9.0, bottom: 6.0 } })
+    let sig = v.style(ui.Style { color: .Some(p.bright), font: small })
+    let doc = v.style(ui.Style { color: .Some(p.op), font: p.text(14.0) })
+    v.row("comp", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.col("box", ui.Box { w: .Fixed(width), style: boxed }) { mut v =>
+            for i in from..to {
+                let it = s.comp.items[i]
+                let (mark, ink) = badge(it.kind, p)
+                let chip = v.style(ui.Style { bg: .Some(ink.with_alpha(0.05)) })
+                let mark_ink = v.style(ui.Style { color: .Some(ink), font: mono(12.0) })
+                v.row_ix(i, ui.Box { h: .Fixed(COMP_ROW), align: .Center, pad: ui.Insets { right: 9.0 }, style: if i == s.comp.pick { on } else { off } }) { mut v =>
+                    v.on_click(.CompPick(i))
+                    v.row("chip", ui.Box { w: .Fixed(COMP_ROW), h: .Fill, align: .Center, justify: .Center, style: chip }) { mut v => v.text("k", mark, mark_ink) }
+                    v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
+                    let shine = lit(it.word, s.comp.query)
+                    let a: u64 = 0
+                    while a < it.word.len() {
+                        let z = a + 1
+                        while z < it.word.len() && shine[z] == shine[a] { z += 1 }
+                        v.text("w$a", it.word[a..z].clone(), if shine[a] { hit } else { word })
+                        a = z
+                    }
+                    v.space()
+                    v.text("r", it.right, right)
+                }
+            }
+            if !about.is_empty() {
+                v.col("about", ui.Box { h: .Hug, style: desc }) { mut v =>
+                    for i in 0..about.len() { v.row_ix(i, ui.Box { h: .Fixed(18.0), align: .Center }) { mut v => v.text("l", about[i].0, if about[i].1 { sig } else { doc }) } }
+                }
+            }
+        }
+    }
+}
+
+fn shortcuts(s: State, mut v: ui.View<Msg>) {
+    let asking = !(s.ask is .None)
+    let none = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    if s.prefix {
+        // Second key after Ctrl+K.
+        chord(mut v, 117u32, CMD, .Upper)
+        chord(mut v, 108u32, CMD, .Lower)
+        chord(mut v, 98u32, CMD, .Tree)
+        chord(mut v, 119u32, CMD, .CloseTab)
+        chord(mut v, 114u32, CMD, .Split)
+        chord(mut v, 110u32, CMD, .OtherPane)
+        chord(mut v, 112u32, CMD, .OtherPane)
+        for k in [ui.KeyIn.Right, ui.KeyIn.Left] { v.key(k, none, .Cmd(.Split)); v.key(k, CMD, .Cmd(.OtherPane)) }
+        v.key(.Escape, none, .Dismiss)
+        return
+    }
+    v.key(.F { n: 4u8 }, none, .Cmd(.Terminal))
+    v.key(.F { n: 4u8 }, shift, .Cmd(.NewTerm))
+    chord(mut v, 246u32, CMD, .Terminal)
+    chord(mut v, 96u32, CMD, .Terminal)
+    chord(mut v, 97u32, CMD_SHIFT, .Agents)
+    if s.in_term && s.term_ix() is .Some(_) && !asking && s.menu is .None {
+        // Everything else belongs to the program in the terminal.
+        chord(mut v, 112u32, CMD_SHIFT, .Palette)
+        return
+    }
+    v.key(.F { n: 2u8 }, none, .Cmd(.Rename))
+    v.key(.F { n: 3u8 }, none, .Cmd(.FindNext))
+    v.key(.F { n: 3u8 }, shift, .Cmd(.FindPrev))
+    v.key(.F { n: 5u8 }, none, .Cmd(.Run))
+    v.key(.F { n: 5u8 }, shift, .Cmd(.Stop))
+    v.key(.F { n: 6u8 }, none, .Cmd(.Test))
+    v.key(.F { n: 7u8 }, none, .Cmd(.Check))
+    v.key(.F { n: 8u8 }, none, .Cmd(.NextError))
+    v.key(.F { n: 9u8 }, none, .Cmd(.Panel))
+    v.key(.F { n: 12u8 }, none, .Cmd(.Declaration))
+    v.key(.PageDown, CMD, .Cmd(.NextTab))
+    v.key(.PageUp, CMD, .Cmd(.PrevTab))
+    v.key(.Tab, CMD, .Cmd(.NextTab))
+    v.key(.Tab, CMD_SHIFT, .Cmd(.PrevTab))
+    v.key(.Up, CMD, .Cmd(.LineUp))
+    v.key(.Down, CMD, .Cmd(.LineDown))
+    v.key(.Space, CMD, .Cmd(.Suggest))
+    v.key(.Up, ui.Mods { opt: true, shift: true }, .Cmd(.CursorUp))
+    v.key(.Down, ui.Mods { opt: true, shift: true }, .Cmd(.CursorDown))
+    chord(mut v, 100u32, CMD, .SelectNext)
+    v.key(.Insert, CMD, .Cmd(.Copy))
+    v.key(.Insert, shift, .Cmd(.Paste))
+    if s.menu is .Some(_) {
+        v.key(.Escape, none, .Menu(.None))
+        for k in [ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.Left, ui.KeyIn.Right, ui.KeyIn.Enter] { v.key(k, none, .Key { key: k, mods: none, rows: 0, cols: 0 }) }
+    } else if s.comp.open { v.key(.Escape, none, .Dismiss) }
+    else if asking { v.key(.Escape, none, .Dismiss) }
+    else if s.active < s.tabs.len() && !s.tabs[s.active].more.is_empty() { v.key(.Escape, none, .Dismiss) }
+    else if s.finding { v.key(.Escape, none, .FindClose) }
+    else if s.panel { v.key(.Escape, none, .Cmd(.Panel)) }
+    // Alt with a letter opens the menu that starts with it.
+    let alt = ui.Mods { opt: true }
+    let at: u64 = 0
+    for c in [100u32, 98u32, 97u32, 119u32, 115u32, 112u32, 104u32] { v.key(.Char { ch: c }, alt, .Menu(.Some(at))); at += 1 }
+    for n in 0..9 { v.key(.Char { ch: 49u32 + n.to_u32() }, alt, .Tab(n)) }
+    v.key(.Char { ch: 107u32 }, CMD, .Prefix)
+    chord(mut v, 112u32, CMD, .Files)
+    chord(mut v, 116u32, CMD, .Files)
+    chord(mut v, 110u32, CMD, .New)
+    chord(mut v, 111u32, CMD, .OpenFile)
+    chord(mut v, 111u32, CMD_SHIFT, .OpenFolder)
+    chord(mut v, 116u32, CMD_SHIFT, .Reopen)
+    chord(mut v, 115u32, CMD, .Save)
+    chord(mut v, 119u32, CMD, .CloseTab)
+    chord(mut v, 102u32, CMD, .Find)
+    chord(mut v, 102u32, CMD_SHIFT, .ProjectFind)
+    chord(mut v, 103u32, CMD, .Goto)
+    chord(mut v, 114u32, CMD, .Symbols)
+    chord(mut v, 98u32, CMD, .Tree)
+    chord(mut v, 92u32, CMD, .Tree)
+    chord(mut v, 98u32, CMD_SHIFT, .Reveal)
+    chord(mut v, 106u32, CMD, .Join)
+    chord(mut v, 108u32, CMD, .SelectLine)
+    chord(mut v, 113u32, CMD, .Quit)
+    // Shifted signs are bound with and without Shift, as layouts differ (`/` is Shift+7 in German).
+    for m in [CMD, CMD_SHIFT] {
+        chord(mut v, 61u32, m, .Bigger)
+        chord(mut v, 43u32, m, .Bigger)
+        chord(mut v, 45u32, m, .Smaller)
+        chord(mut v, 47u32, m, .Comment)
+        chord(mut v, 55u32, CMD_SHIFT, .Comment)
+    }
+    chord(mut v, 48u32, CMD, .ResetSize)
+    for m in [CMD, ui.Mods { cmd: true, opt: true }] { chord(mut v, 93u32, m, .Indent); chord(mut v, 91u32, m, .Outdent) }
+    chord(mut v, 122u32, CMD, .Undo)
+    chord(mut v, 121u32, CMD, .Redo)
+    chord(mut v, 120u32, CMD, .Cut)
+    chord(mut v, 99u32, CMD, .Copy)
+    chord(mut v, 118u32, CMD, .Paste)
+    chord(mut v, 97u32, CMD, .SelectAll)
+    chord(mut v, 112u32, CMD_SHIFT, .Palette)
+    chord(mut v, 115u32, CMD_SHIFT, .SaveAs)
+    chord(mut v, 100u32, CMD_SHIFT, .Duplicate)
+    chord(mut v, 107u32, CMD_SHIFT, .DeleteLine)
+    chord(mut v, 122u32, CMD_SHIFT, .Redo)
+}
+
+/// Binds a letter; with Shift some hosts report the capital, so both spellings are bound.
+fn chord(mut v: ui.View<Msg>, ch: u32, m: ui.Mods, c: Cmd) {
+    v.key(.Char { ch }, m, .Cmd(c))
+    if m.shift && ch >= 97u32 && ch <= 122u32 { v.key(.Char { ch: ch - 32u32 }, m, .Cmd(c)) }
+}
+
+fn icon_of(name: str) -> str {
+    let l = name.lower()
+    if l.starts_with("readme") { return I_BOOK }
+    for e in [".png", ".jpg", ".jpeg", ".svg", ".gif", ".webp", ".ico"] { if l.ends_with(e) { return I_MEDIA } }
+    if lang_of(l) == "text" { I_TEXT } else { I_CODE }
+}
+
+fn tree(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(p.side) })
+    let plain = v.style(ui.Style { hover_bg: .Some(p.hover) })
+    let here = v.style(ui.Style { bg: .Some(p.pick) })
+    let title = v.style(ui.Style { color: .Some(p.bright), font: p.text(15.0) })
+    let name = v.style(ui.Style { color: .Some(p.fg), font: p.text(15.0) })
+    let lit = v.style(ui.Style { color: .Some(p.bright), font: p.text(15.0) })
+    let fresh = v.style(ui.Style { color: .Some(p.added), font: p.text(15.0) })
+    let edited = v.style(ui.Style { color: .Some(p.changed), font: p.text(15.0) })
+    let arrow = v.style(ui.Style { color: .Some(p.dim), font: icon_font(12.0) })
+    let sign = v.style(ui.Style { color: .Some(p.dim), font: icon_font(15.0) })
+    let edge = v.style(ui.Style { bg: .Some(p.border) })
+    v.col("tree", ui.Box { w: .Fixed(TREE_W), h: .Fill, style: side }) { mut v =>
+        v.row("dock", ui.Box { h: .Fixed(TABS_H - 1.0), align: .Center, justify: .Center }) { mut v => v.text("t", "Projekt", title) }
+        v.rect("dockline", ui.Box { h: .Fixed(1.0), style: edge })
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            v.row("rootrow", ui.Box { h: .Fixed(TABS_H), align: .Center, gap: 5.0, pad: ui.Insets { left: 10.0 }, style: if s.picked == s.root { here } else { plain } }) { mut v =>
+                v.on_click(.Root)
+                v.text_box("a", if s.root_open { I_DOWN } else { I_RIGHT }, .Fixed(13.0), .Hug, arrow)
+                v.text("i", if s.branch.is_empty() { I_DIR } else { I_REPO }, sign)
+                v.text("n", base_name(s.root), lit)
+            }
+            if s.root_open {
+                for i in 0..s.nodes.len() {
+                    let n = s.nodes[i]
+                    let on = n.path == s.picked
+                    let left = 27.0 + n.depth.to_f32() * 17.0 + (if n.dir { 0.0 } else { 18.0 })
+                    let state: u64 = 0
+                    let inside = "${n.path}/"
+                    for t in s.touched { if t.0 == n.path || (n.dir && t.0.starts_with(inside)) { state = if t.1 && !n.dir { 1 } else { 2 } } }
+                    v.row(n.path, ui.Box { h: .Fixed(26.0), align: .Center, gap: 5.0, pad: ui.Insets { left }, style: if on { here } else { plain } }) { mut v =>
+                        v.on_click(.Node(i))
+                        if n.dir { v.text_box("a", if n.open { I_DOWN } else { I_RIGHT }, .Fixed(13.0), .Hug, arrow) }
+                        v.text("i", if n.dir { I_DIR } else { icon_of(n.name) }, sign)
+                        v.text("name", n.name, if state == 1 { fresh } else if state == 2 { edited } else if on { lit } else { name })
+                    }
+                    v.on_input { move e => if e.kind is .Down { button, .. } && button is .Right { .Send(.Popup { which: MENU_TREE, node: .Some(i), x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Pass } }
+                }
+            }
+        }
+    }
+    v.on_input { move e => if e.kind is .Down { button, .. } && button is .Right { .Send(.Popup { which: MENU_TREE, node: .None, x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Pass } }
+    v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+}
+
+/// Equal tabs across the bar; the active one is lit and marked on its left edge.
+fn tabs(s: State, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(p.side), clip_children: true })
+    let mark = v.style(ui.Style { bg: .Some(p.accent) })
+    let line = v.style(ui.Style { bg: .Some(p.border) })
+    let soft = v.style(ui.Style { bg: .Some(p.dim) })
+    let live_bg = v.style(ui.Style { bg: .Some(p.bg) })
+    let idle_bg = v.style(ui.Style { bg: .Some(p.side), hover_bg: .Some(p.hover) })
+    let bright = v.style(ui.Style { color: .Some(p.bright), font: p.text(15.0) })
+    let dim = v.style(ui.Style { color: .Some(p.dim), hover_color: .Some(p.fg), inherit_hover: true, font: p.text(15.0) })
+    let sign = v.style(ui.Style { color: .Some(p.dim), font: icon_font(14.0) })
+    let dot = v.style(ui.Style { color: .Some(p.accent), font: icon_font(13.0) })
+    let shut = v.style(ui.Style { color: .Some(p.dim), hover_color: .Some(p.accent), inherit_hover: true, font: icon_font(13.0) })
+    let n = s.tabs.len()
+    v.row("tabs", ui.Box { h: .Fixed(TABS_H), style: bar }) { mut v =>
+        if n > 0 {
+            let fits = std.num.max((w / 110.0).to_u64(), 1)
+            let shown = std.num.min(fits, n)
+            let from = if s.active >= shown { s.active + 1 - shown } else { 0 }
+            let tw = std.num.min((w / shown.to_f32()).floor(), 220.0)
+            let room = std.num.max(((tw - 74.0) / 7.2).to_u64(), 3)
+            for i in from..from + shown {
+                let t = s.tabs[i]
+                let live = i == s.active
+                let name = if std.text.char_count(t.name) > room { let cut = std.text.floor_char_boundary(t.name, room - 1); "${t.name[0..cut]}…" } else { t.name.clone() }
+                v.col_ix(i, ui.Box { w: .Fixed(tw), h: .Fill, style: if live { live_bg } else { idle_bg } }) { mut v =>
+                    v.on_click(.Tab(i))
+                    v.row("top", ui.Box { h: .Fixed(TABS_H - 1.0), align: .Center }) { mut v =>
+                        v.rect("mark", ui.Box { w: .Fixed(2.0), h: .Fill, style: if live { mark } else if s.side is .Some(k) && k == i { soft } else { ui.StyleId.none() } })
+                        v.spacer("l", .Fixed(24.0), .Fixed(1.0))
+                        v.row("mid", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+                            v.text("i", icon_of(t.name), sign)
+                            v.text("name", name, if live { bright } else { dim })
+                        }
+                        v.row("shut", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(.Shut(i))
+                            v.text("x", if t.dirty { I_DOT } else { I_X }, if t.dirty { dot } else { shut })
+                        }
+                        v.rect("r", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+                    }
+                    if !live { v.rect("b", ui.Box { h: .Fixed(1.0), style: line }) }
+                }
+            }
+        }
+        v.col("rest", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("b", ui.Box { h: .Fixed(1.0), style: line }) }
+    }
+}
+
+fn welcome(p: Palette, h: f32, mut v: ui.View<Msg>) {
+    let big = v.style(ui.Style { color: .Some(p.accent), font: p.head(33.0) })
+    let key = v.style(ui.Style { color: .Some(p.bright), font: mono(12.0) })
+    let dim = v.style(ui.Style { color: .Some(p.dim), font: p.text(16.0) })
+    v.col("code", ui.Box { h: .Fixed(h), justify: .Center, align: .Center, gap: 10.0 }) { mut v =>
+        v.text("title", "Ichr", big)
+        for c in [Cmd.Palette, Cmd.Files, Cmd.OpenFolder, Cmd.ProjectFind, Cmd.Run] {
+            let what = if c is .Palette { "Alle Befehle" } else if c is .Files { "Datei im Projekt öffnen" } else if c is .OpenFolder { "Ordner öffnen" } else if c is .ProjectFind { "Im Projekt suchen" } else { "Mit Blood starten" }
+            v.row(what, ui.Box { w: .Fixed(320.0), gap: 14.0 }) { mut v =>
+                v.text_box("k", keys_of(c), .Fixed(130.0), .Hug, key)
+                v.text("t", what, dim)
+            }
+        }
+    }
+}
+
+/// Draws columns `a..z` of a line as a coloured bar under the text.
+fn bar(mut v: ui.View<Msg>, key: str, g: Grid, a: u64, z: u64, style: ui.StyleId) {
+    let lo = std.num.max(a, g.left) - g.left
+    let hi = std.num.min(std.num.max(z, g.left) - g.left, g.cols + 1)
+    if hi <= lo { return }
+    v.row(key, ui.Box { h: .Fill }) { mut v =>
+        v.spacer("x", .Fixed(g.gutter + lo.to_f32() * g.cw), .Fill)
+        v.rect("bar", ui.Box { w: .Fixed((hi - lo).to_f32() * g.cw), h: .Fill, style })
+    }
+}
+
+fn piece(mut v: ui.View<Msg>, ix: u64, mut text: str, cells: u64, g: Grid, style: ui.StyleId) {
+    if cells == 0 { return }
+    v.text_box("t$ix", text, .Fixed(cells.to_f32() * g.cw), .Hug, style)
+    text = ""
+}
+
+fn code(s: State, b: Buffer, top: u64, focus: bool, p: Palette, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let font = mono(s.size)
+    let g = Grid.of(b, top, s.size, w, h, mut v)
+    let (cw, lh, gutter) = (g.cw, g.lh, g.gutter)
+    let find = Opts { exact: s.exact, whole: s.whole }
+    let pair: Option<(u64, u64)> = if focus { b.brackets() } else { .None }
+    let guide = v.style(ui.Style { bg: .Some(p.border) })
+    let mate = v.style(ui.Style { bg: .Some(p.accent) })
+    let area = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
+    let line_on = v.style(ui.Style { bg: .Some(p.line) })
+    let sel_bg = v.style(ui.Style { bg: .Some(p.sel) })
+    let hit_bg = v.style(ui.Style { bg: .Some(p.hit) })
+    let caret = v.style(ui.Style { bg: .Some(p.accent) })
+    let num = v.style(ui.Style { color: .Some(p.dim), font, text_align: .Some(.Right), skip_text_measure: true })
+    let num_on = v.style(ui.Style { color: .Some(p.bright), font, text_align: .Some(.Right), skip_text_measure: true })
+    let num_bad = v.style(ui.Style { color: .Some(p.accent), font, text_align: .Some(.Right), skip_text_measure: true })
+    let err = v.style(ui.Style { color: .Some(p.accent), font: mono(std.num.max(s.size - 1.5, 8.0)) })
+    let sels = b.sels()
+    let (lo, hi) = b.sel()
+    let at = b.line_of(b.caret)
+    // Other places with the selected word light up.
+    let same = if lo != hi && hi - lo < 200 && b.more.is_empty() { b.sel_text() } else { "" }
+    let twin = Opts { exact: true, whole: true }
+    for k in 0..same.len() { if !is_word(same.byte(k)) { same = ""; break } }
+    let spans: Vec<syntax.Span> = []
+    v.col(if focus { "code" } else { "other" }, ui.Box { w: .Fixed(w), h: .Fixed(h), style: area }) { mut v =>
+        for r in 0..g.rows + 1 {
+            let i = top + r
+            if i >= b.lines() { break }
+            let line = b.line(i)
+            let start = b.line_start(i)
+            let end = start + line.len()
+            let live = focus && i == at && lo == hi
+            v.stack_ix(r, ui.Box { h: .Fixed(lh), style: if live { line_on } else { ui.StyleId.none() } }) { mut v =>
+                if s.finding && !s.find.is_empty() {
+                    let from: u64 = 0
+                    while find_as(line, s.find, from, find) is .Some(m) {
+                        bar(mut v, "m$m", g, col_in(line, m), col_in(line, m + s.find.len()), hit_bg)
+                        from = m + s.find.len()
+                    }
+                }
+                if !same.is_empty() {
+                    let from: u64 = 0
+                    while find_as(line, same, from, twin) is .Some(m) {
+                        if start + m != lo { bar(mut v, "s$m", g, col_in(line, m), col_in(line, m + same.len()), hit_bg) }
+                        from = m + same.len()
+                    }
+                }
+                for k in 0..sels.len() {
+                    let (lo, hi, _) = sels[k]
+                    if lo != hi && lo <= end && hi > start {
+                        let a = if lo > start { col_in(line, lo - start) } else { 0 }
+                        // A selected line break shows as one extra cell.
+                        let z = if hi > end { col_in(line, line.len()) + 1 } else { col_in(line, hi - start) }
+                        bar(mut v, "sel$k", g, a, z, sel_bg)
+                    }
+                }
+                if i < b.marks.len() && !(b.marks[i] is .Same) {
+                    let ink = v.style(ui.Style { bg: .Some(mark_ink(b.marks[i], p)) })
+                    v.row("git", ui.Box { h: .Fill }) { mut v =>
+                        v.spacer("x", .Fixed(gutter - cw * 0.75), .Fill)
+                        v.rect("bar", ui.Box { w: .Fixed(if b.marks[i] is .Cut { 6.0 } else { 2.0 }), h: if b.marks[i] is .Cut { .Fixed(2.0) } else { .Fill }, style: ink })
+                    }
+                }
+                // The wrap guide after column 80.
+                if g.left <= 80 && 80 - g.left < g.cols {
+                    v.row("guide", ui.Box { h: .Fill }) { mut v =>
+                        v.spacer("x", .Fixed(gutter + (80 - g.left).to_f32() * cw), .Fill)
+                        v.rect("bar", ui.Box { w: .Fixed(1.0), h: .Fill, style: guide })
+                    }
+                }
+                if pair is .Some(ends) {
+                    for at in [ends.0, ends.1] {
+                        if at >= start && at < end {
+                            let c = col_in(line, at - start)
+                            if c >= g.left { v.col("mate$at", ui.Box { h: .Fill, justify: .End }) { mut v => v.row("r", ui.Box { h: .Fixed(1.0) }) { mut v =>
+                                v.spacer("x", .Fixed(gutter + (c - g.left).to_f32() * cw), .Fill)
+                                v.rect("bar", ui.Box { w: .Fixed(cw), h: .Fill, style: mate })
+                            } } }
+                        }
+                    }
+                }
+                let bad = false
+                let why = ""
+                for d in s.diags { if d.line == i + 1 && d.path == b.path { if !bad { why = plain_error(d.text) }; bad = true } }
+                if bad {
+                    // The problem itself, after the end of its line.
+                    let c = col_in(line, line.len())
+                    let x = gutter + (std.num.max(c, g.left) - g.left + 3).to_f32() * cw
+                    if x < w - 40.0 { v.row("why", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                        v.spacer("x", .Fixed(x), .Fixed(1.0))
+                        v.text_box("t", why, .Fixed(4000.0), .Hug, err)
+                    } }
+                }
+                v.row("text", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                    v.text_box("n", if bad { "● ${i + 1}" } else { "${i + 1}" }, .Fixed(gutter - cw * 1.5), .Hug, if bad { num_bad } else if i == at { num_on } else { num })
+                    v.spacer("gap", .Fixed(cw * 1.5), .Fixed(1.0))
+                    if i < b.lex.len() {
+                        let lx = b.lex[i]
+                        syntax.lex_line(mut lx, line, mut spans)
+                        let col: u64 = 0
+                        let run = ""
+                        let cells: u64 = 0
+                        let n: u64 = 0
+                        let tone = syntax.Tone.Plain
+                        for sp in spans {
+                            if !(sp.tone is .Space) && sp.tone != tone {
+                                piece(mut v, n, mut run, cells, g, v.style(ui.Style { color: .Some(p.ink(tone)), font, skip_text_measure: true }))
+                                n += 1
+                                cells = 0
+                                tone = sp.tone
+                            }
+                            let k = sp.start
+                            while k < sp.end && col < g.left + g.cols + 1 {
+                                let e = k + 1
+                                while e < line.len() && (line.byte(e) & 0xC0u8) == 0x80u8 { e += 1 }
+                                let wide = if line.byte(k) == 9u8 { TAB - col % TAB } else { 1 }
+                                for _ in 0..wide {
+                                    if col >= g.left {
+                                        if line.byte(k) == 9u8 { run.push(" ") } else { run.push(line[k..e]) }
+                                        cells += 1
+                                    }
+                                    col += 1
+                                }
+                                k = e
+                            }
+                        }
+                        piece(mut v, n, mut run, cells, g, v.style(ui.Style { color: .Some(p.ink(tone)), font, skip_text_measure: true }))
+                    }
+                }
+                for k in 0..sels.len() {
+                    let here = sels[k].2
+                    if !focus || here < start || here > end { continue }
+                    let c = col_in(line, here - start)
+                    if c >= g.left {
+                        v.row("caret$k", ui.Box { h: .Fill }) { mut v =>
+                            v.spacer("x", .Fixed(gutter + (c - g.left).to_f32() * cw - 1.0), .Fill)
+                            v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fill, style: caret })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !focus {
+        v.on_input { move e =>
+            let (line, col) = g.cell(e.x, e.y)
+            match e.kind {
+                .Down { button, .. } => if button is .Left { .Send(.Across { line, col }) } else { .Pass }
+                .Wheel { dy, precise, .. } => .Send(.AcrossWheel(lines_of(dy / g.lh * (if precise { 1.0 } else { 3.0 }))))
+                _ => .Pass
+            }
+        }
+        return
+    }
+    let dragging = s.drag
+    let prefix = s.prefix
+    v.on_input { move e =>
+        let (line, col) = g.cell(e.x, e.y)
+        match e.kind {
+            .Down { button, clicks } => if button is .Left && e.mods.cmd { .Send(.AddCursor { line, col }) } else if button is .Left { .Send(.Press { line, col, clicks, extend: e.mods.shift }) } else if button is .Right { .Send(.Popup { which: MENU_CODE, node: .None, x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Pass }
+            .Move => if dragging { .Send(.Drag { line, col, rows: g.rows, cols: g.cols }) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(.Drop)
+            // One notch of a plain mouse wheel moves three lines.
+            .Wheel { dx, dy, precise } => .Send(.Wheel { down: lines_of(dy / g.lh * (if precise { 1.0 } else { 3.0 })), right: lines_of(dx / g.cw), rows: g.rows })
+            .Key { key, .. } => if !prefix && wants(key, e.mods) { .Send(.Key { key, mods: e.mods, rows: g.rows, cols: g.cols }) } else { .Pass }
+            .Text { text } => .Send(.Text { text, rows: g.rows, cols: g.cols })
+            _ => .Pass
+        }
+    }
+}
+
+/// `[check] rejected type_mismatch: expected …` without the compiler's prefix.
+fn plain_error(text: str) -> str {
+    for m in [" rejected ", "error: "] { if find_in(text, m, 0) is .Some(i) { return text[i + m.len()..text.len()].clone() } }
+    text.clone()
+}
+
+/// Whole lines for a wheel turn; small turns still move one line.
+fn lines_of(d: f32) -> i64 {
+    if d > 0.05 { std.num.clamp(d.round().to_i64(), 1, 30) } else if d < -0.05 { std.num.clamp(d.round().to_i64(), -30, -1) } else { 0 }
+}
+
+fn small_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(p.raised), hover_bg: .Some(p.border), color: .Some(p.bright), font: p.text(14.0), pad: ui.Insets { left: 9.0, top: 4.0, right: 9.0, bottom: 4.0 } })
+    v.button_box(key, label, .Hug, .Fixed(28.0), st, move msg)
+}
+
+fn finder(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(p.side), pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } })
+    let edge = v.style(ui.Style { bg: .Some(p.border) })
+    let head = v.style(ui.Style { color: .Some(p.dim), font: p.text(14.0) })
+    let spec = ui.FieldSpec { h: .Fixed(28.0), style: boxed_field(p, s.find.is_empty(), mut v) }
+    let with = ui.FieldSpec { h: .Fixed(28.0), style: boxed_field(p, s.with.is_empty(), mut v) }
+    let count: u64 = 0
+    if s.active < s.tabs.len() && !s.find.is_empty() && s.tabs[s.active].len() < 400_000 {
+        let t = s.tabs[s.active].doc.text()
+        let from: u64 = 0
+        while find_as(t, s.find, from, Opts { exact: s.exact, whole: s.whole }) is .Some(m) { count += 1; from = m + s.find.len() }
+    }
+    v.rect("findline", ui.Box { h: .Fixed(1.0), style: edge })
+    v.col("finder", ui.Box { h: .Fixed(FIND_H - 1.0), gap: 6.0, style: bg }) { mut v =>
+        v.row("r0", ui.Box { h: .Fixed(34.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.text("t", if s.find.is_empty() { "In dieser Datei suchen" } else { "$count Treffer für „${s.find}“" }, head)
+            v.space()
+            toggle(mut v, p, "exact", "Aa", s.exact, .Exact)
+            toggle(mut v, p, "whole", "Wort", s.whole, .Whole)
+            small_button(mut v, p, "shut", "×", .FindClose)
+        }
+        v.row("r1", ui.Box { h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.col("a", ui.Box {}) { mut v =>
+                v.field("find", "Suchen", s.find, spec) { move q => .FindText(q) }
+                v.on_key(.Enter, ui.Mods {}, .FindGo(true))
+                v.on_key(.Enter, ui.Mods { shift: true }, .FindGo(false))
+            }
+            wide_button(mut v, p, "prev", "Zurück", .FindGo(false))
+            wide_button(mut v, p, "next", "Weiter", .FindGo(true))
+        }
+        v.row("r2", ui.Box { h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.col("b", ui.Box {}) { mut v =>
+                v.field("with", "Ersetzen durch", s.with, with) { move q => .WithText(q) }
+                v.on_key(.Enter, ui.Mods {}, .ReplaceOne)
+            }
+            wide_button(mut v, p, "one", "Ersetzen", .ReplaceOne)
+            wide_button(mut v, p, "all", "Alle ersetzen", .ReplaceAll)
+        }
+    }
+}
+
+fn boxed_field(p: Palette, empty: bool, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(p.raised), border_w: 1.0, border: .Some(p.border), color: .Some(if empty { p.dim } else { p.bright }), caret_ink: .Some(p.accent), font: p.text(15.0), pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 } })
+}
+
+fn wide_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(p.raised), hover_bg: .Some(p.pick), border_w: 1.0, border: .Some(p.border), color: .Some(p.bright), font: p.text(14.0), text_align: .Some(.Center) })
+    v.button_box(key, label, .Fixed(110.0), .Fixed(28.0), st, move msg)
+}
+
+fn toggle(mut v: ui.View<Msg>, p: Palette, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { p.pick } else { p.raised }), hover_bg: .Some(p.pick), border_w: 1.0, border: .Some(if on { p.accent } else { p.border }), color: .Some(if on { p.bright } else { p.dim }), font: p.text(14.0), pad: ui.Insets { left: 9.0, top: 3.0, right: 9.0, bottom: 3.0 } })
+    v.button_box(key, label, .Hug, .Fixed(26.0), st, move msg)
+}
+
+/// The dock below the text: output, search hits and terminals.
+fn panel(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(p.side) })
+    let edge = v.style(ui.Style { bg: .Some(p.border) })
+    let text = v.style(ui.Style { color: .Some(p.fg), font: mono(12.0) })
+    let head = v.style(ui.Style { color: .Some(p.dim), font: mono(12.0) })
+    let bad = v.style(ui.Style { color: .Some(p.prop), font: mono(12.0) })
+    let link = v.style(ui.Style { color: .Some(p.func), font: mono(12.0) })
+    let hover = v.style(ui.Style { hover_bg: .Some(p.hover) })
+    let title = v.style(ui.Style { color: .Some(p.bright), font: p.text(15.0) })
+    let grip = v.style(ui.Style { hover_bg: .Some(p.accent) })
+    let full = s.dock()
+    v.col("panel", ui.Box { h: .Fixed(full), style: bg }) { mut v =>
+        v.stack("edge", ui.Box { h: .Fixed(5.0), style: grip }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: edge }) }
+        v.on_input { move e => match e.kind {
+            .Down { button, .. } => if button is .Left { .Take } else { .Pass }
+            .Move => if e.y > 5.0 || e.y < 0.0 { .Send(.DockSize(full - e.y)) } else { .Pass }
+            _ => .Pass
+        } }
+        v.row("head", ui.Box { h: .Fixed(DOCK_HEAD - 5.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 6.0, right: 10.0 } }) { mut v =>
+            let on = v.style(ui.Style { bg: .Some(p.pick) })
+            let off = v.style(ui.Style { hover_bg: .Some(p.hover) })
+            let quiet = v.style(ui.Style { color: .Some(p.dim), font: p.text(15.0) })
+            let icon = v.style(ui.Style { color: .Some(p.dim), font: icon_font(13.0), hover_color: .Some(p.bright) })
+            let ring = v.style(ui.Style { bg: .Some(p.accent), radius: 3.0 })
+            let out = s.term_ix() is .None
+            v.row("t0", ui.Box { w: .Hug, h: .Fill, align: .Center, style: if out { on } else { off }, pad: ui.Insets { left: 8.0, right: 8.0 } }) { mut v =>
+                v.on_click(.DockTab(.None))
+                v.text("t", if s.show_hits { "${s.hits.len()} Treffer für „${s.hit_text}“" } else if s.job.is_empty() || s.quiet { "Ausgabe" } else { "blood ${s.job} läuft" }, if out { title } else { quiet })
+            }
+            for i in 0..s.terms.len() {
+                let t = s.terms[i]
+                let live = !out && s.term_at is .Some(k) && k == i
+                v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0, style: if live { on } else { off }, pad: ui.Insets { left: 8.0, right: 8.0 } }) { mut v =>
+                    v.on_click(.DockTab(.Some(i)))
+                    v.text("i", if t.agent { I_AGENT } else { I_TERM }, icon)
+                    v.text("n", t.name, if live { title } else { quiet })
+                    if t.rings && !live { v.rect("ring", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: ring }) }
+                    v.row("x", ui.Box { w: .Fixed(14.0), h: .Fixed(18.0), align: .Center }) { mut v => v.on_click(.TermClose(i)); v.text("x", I_X, icon) }
+                }
+            }
+            small_button(mut v, p, "more", "+ Terminal", .Cmd(.NewTerm))
+            small_button(mut v, p, "agent", "+ Agent", .Cmd(.Agents))
+            v.space()
+            if out {
+                small_button(mut v, p, "check", "Prüfen", .Cmd(.Check))
+                small_button(mut v, p, "run", "Starten", .Cmd(.Run))
+                small_button(mut v, p, "test", "Testen", .Cmd(.Test))
+                if !s.job.is_empty() { small_button(mut v, p, "stop", "Stoppen", .Cmd(.Stop)) }
+            }
+            small_button(mut v, p, "shut", "×", if out { .Cmd(.Panel) } else { .DockHide })
+        }
+        if s.term_ix() is .Some(k) {
+            terminal(s.terms[k], full - DOCK_HEAD, mut v)
+            return
+        }
+        v.scroll("out", ui.Box { h: .Fill, pad: ui.Insets { left: 12.0, bottom: 8.0 } }) { mut v =>
+            if s.show_hits {
+                for i in 0..s.hits.len() {
+                    let h = s.hits[i]
+                    if i == 0 || s.hits[i - 1].path != h.path { v.row_at("file", i, ui.Box { h: .Fixed(24.0), align: .Center }) { mut v => v.text("f", s.shown(h.path), title) } }
+                    v.row_at("hit", i, ui.Box { h: .Fixed(19.0), align: .Center, style: hover }) { mut v =>
+                        v.on_click(.Hit(i))
+                        v.text_box("n", "${h.line}", .Fixed(52.0), .Hug, link)
+                        v.text_box("l", h.text, .Fixed(3000.0), .Hug, text)
+                    }
+                }
+                return
+            }
+            // The newest lines are the useful ones; a long log shows its end.
+            let from = if s.out.len() > 400 { s.out.len() - 400 } else { 0 }
+            for i in from..s.out.len() {
+                let l = s.out[i]
+                let jump = parse_arrow(l) is .Some(_)
+                let st = if jump { link } else if l.starts_with("error") || l.contains(" rejected ") || l.starts_with("blood trap") { bad } else if i == 0 { head } else { text }
+                v.row_ix(i, ui.Box { h: .Fixed(18.0), align: .Center, style: if jump { hover } else { ui.StyleId.none() } }) { mut v =>
+                    if jump { v.on_click(.Line(i)) }
+                    v.text_box("l", std.text.replace(l, "\t", "    "), .Fixed(4000.0), .Hug, st)
+                }
+            }
+        }
+    }
+}
+
+/// The one character `text` consists of, or `.None`.
+pub fn scalar_of(text: str) -> Option<u32> {
+    if text.is_empty() { return .None }
+    let b = text.byte(0).to_u32()
+    let n: u64 = if b < 128u32 { 1 } else if b < 224u32 { 2 } else if b < 240u32 { 3 } else { 4 }
+    if text.len() != n { return .None }
+    let c = if n == 1 { b } else if n == 2 { b & 31u32 } else if n == 3 { b & 15u32 } else { b & 7u32 }
+    for i in 1..n { c = (c << 6u32) | (text.byte(i).to_u32() & 63u32) }
+    .Some(c)
+}
+
+/// The showing terminal; its keys, text and pointer go to the program.
+fn terminal(t: Term, h: f32, mut v: ui.View<Msg>) {
+    v.stack("term", ui.Box { h: .Fixed(h) }) { mut v => ui.terminal.view_pane(t.pane, mut v) }
+    let m = t.pane.metrics
+    let size = t.pane.term.size()
+    v.on_input { move e =>
+        let (col, row) = m.hit_cell(e.x, e.y, size)
+        // Ctrl arrives as `cmd` on Linux.
+        let mods = vt.KeyMods { shift: e.mods.shift, alt: e.mods.opt, ctrl: e.mods.cmd || e.mods.ctrl }
+        match e.kind {
+            .Down { button, clicks } => match button {
+                .Left => .Send(.TermIn(.PointerDown { button: .Left, col, row, x_pt: e.x, y_pt: e.y, clicks: match (clicks - 1) % 3 { 0 => .Single, 1 => .Double, _ => .Triple }, mods }))
+                .Right => .Send(.Popup { which: MENU_TERM, node: .None, x: e.rect.x + e.x, y: e.rect.y + e.y })
+                .Middle => .Pass
+            }
+            .Up { button } => if button is .Left { .Send(.TermIn(.PointerUp { button: .Left, col, row, x_pt: e.x, y_pt: e.y, mods })) } else { .Pass }
+            .Move => .Send(.TermIn(.PointerMove { col, row, x_pt: e.x, y_pt: e.y, mods }))
+            .Wheel { dy, precise, .. } => {
+                let n = lines_of(dy / m.cell_h * (if precise { 1.0 } else { 3.0 }))
+                if n == 0 { .Pass } else { .Send(.TermIn(.Scroll { delta_lines: 0 - n, mods, col, row, x_pt: e.x, y_pt: e.y })) }
+            }
+            .Text { text } => {
+                if scalar_of(text) is .Some(c) { .Send(.TermIn(.Key(vt.KeyEvent { key: .Char(c), mods, text: text.clone() }))) }
+                else { .Send(.TermIn(.Commit { text: text.clone(), composed: false })) }
+            }
+            .Composing { text, caret } => .Send(.TermIn(.Preedit { text: text.clone(), cursor: caret }))
+            .Key { key, repeat } => {
+                if key is .F { n } && n == 4u8 { return .Pass }
+                let both = mods.ctrl && mods.shift
+                if key is .Char { ch } {
+                    let c = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+                    if both && c == 99u32 { return .Send(.TermIn(.Copy)) }
+                    if both && c == 118u32 { return .Send(.TermIn(.Paste(""))) }
+                    if both && c == 102u32 { return .Send(.TermIn(.OpenFind)) }
+                    if (both && (c == 112u32 || c == 97u32)) || (mods.ctrl && (c == 246u32 || c == 96u32)) { return .Pass }
+                }
+                if term_key(key) is .Some(k) {
+                    let said = if key is .Space && !mods.ctrl && !mods.alt { " " } else { "" }
+                    .Send(.TermIn(.Key(vt.KeyEvent { key: k, mods, action: if repeat { .Repeat } else { .Press }, text: said })))
+                } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+}
+
+fn status(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(p.side), color: .Some(p.dim), pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } })
+    let dim = v.style(ui.Style { color: .Some(p.op), font: p.text(14.0) })
+    let red = v.style(ui.Style { color: .Some(p.accent), font: p.text(14.0) })
+    let sign = v.style(ui.Style { color: .Some(p.op), font: icon_font(14.0) })
+    let edge = v.style(ui.Style { bg: .Some(p.border) })
+    v.rect("line", ui.Box { h: .Fixed(1.0), style: edge })
+    v.row("status", ui.Box { h: .Fixed(STATUS_H), align: .Center, gap: 16.0, style: bg }) { mut v =>
+        if s.active < s.tabs.len() {
+            let b = s.tabs[s.active]
+            let (l, c) = b.pos(b.caret)
+            v.text("path", if b.path.is_empty() { b.name.clone() } else { s.shown(b.path) }, dim)
+            v.text("pos", "${l + 1}:${c + 1}", dim)
+            if !b.more.is_empty() { v.text("many", "${b.more.len() + 1} Cursor", dim) }
+            else if b.has_sel() {
+                let (lo, hi) = b.sel()
+                v.text("sel", "(${b.line_of(hi) - b.line_of(lo) + 1}, ${std.text.char_count(b.sel_text())})", dim)
+            }
+        }
+        if !s.trail.is_empty() { v.text("trail", s.trail, dim) }
+        if s.prefix { v.text("prefix", "Strg+K …", dim) }
+        else if !s.note.is_empty() { v.text("note", s.note, if s.alarm { red } else { dim }) }
+        v.space()
+        if s.active < s.tabs.len() {
+            let b = s.tabs[s.active]
+            v.text("eol", if b.crlf { "CRLF" } else { "LF" }, dim)
+            v.text("enc", "UTF-8", dim)
+            v.text("lang", if b.lang == "blood" { "Blood" } else if b.lang == "text" { "Text" } else { b.lang.clone() }, dim)
+        }
+        if !s.branch.is_empty() {
+            v.row("branch", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0 }) { mut v => v.text("i", I_BRANCH, sign); v.text("b", s.branch, dim) }
+        }
+    }
+}
+
+fn palette(s: State, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { overlay: true })
+    let boxed = v.style(ui.Style { bg: .Some(p.side), border_w: 1.0, border: .Some(p.border), clip_children: true, overlay: true })
+    let st = v.style(ui.Style { bg: .Some(p.bg), border_w: 1.0, border: .Some(p.accent), color: .Some(if s.query.is_empty() { p.dim } else { p.bright }), caret_ink: .Some(p.accent), font: p.text(15.0), pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 } })
+    let on = v.style(ui.Style { bg: .Some(p.pick) })
+    let off = v.style(ui.Style { hover_bg: .Some(p.hover) })
+    let bright = v.style(ui.Style { color: .Some(p.bright), font: p.text(15.0) })
+    let dim = v.style(ui.Style { color: .Some(p.dim), font: p.text(14.0) })
+    let title = match s.ask {
+        .Commands => "Befehl eingeben", .Files => "Datei aus ${base_name(s.root)} öffnen", .Goto => "Zeilennummer"
+        .SaveAs => "Speichern unter, ausgehend von ${base_name(s.root)}", .Folder => "Ordner zum Öffnen"
+        .OpenFile => "Datei öffnen", .Symbols => "Symbol in dieser Datei", .Project => "Im Projekt suchen"
+        .NewFile => "Pfad der neuen Datei", .NewFolder => "Pfad des neuen Ordners", .Rename => "Neuer Pfad", .CopyFile => "Pfad der Kopie"
+        .Trash => "${s.shown(s.picked)} in den Papierkorb legen?", .About => "Ichr 0.4.1, ein Editor für Blood"
+        .Close => "Diese Datei hat ungespeicherte Änderungen", .Quit => "Es gibt ungespeicherte Änderungen", .None => ""
+        .Agents => "Befehl des externen Agenten", .Clash => "Ein anderes Programm hat diese Datei inzwischen geändert"
+    }
+    let hint = if s.ask is .Close | .Clash | .Quit | .Trash | .About { "Auswahl mit Pfeiltasten und Eingabe" } else { title }
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Dismiss) }
+    v.col("ask", ui.Box { h: .Hug, align: .Center, pad: ui.Insets { top: MENU_H } }) { mut v =>
+        v.col("box", ui.Box { w: .Fixed(std.num.min(540.0, w - 40.0)), gap: 8.0, pad: ui.Insets.all(10.0), style: boxed }) { mut v =>
+            if s.ask is .Close | .Clash | .Quit | .Trash | .About { v.text("title", title, bright) }
+            v.field("query", hint, s.query, ui.FieldSpec { h: .Fixed(32.0), style: st }) { move q => .Query(q) }
+            v.on_key(.Down, ui.Mods {}, .Move(1))
+            v.on_key(.Up, ui.Mods {}, .Move(-1))
+            v.on_key(.Enter, ui.Mods {}, .Pick(.None))
+            v.on_key(.Escape, ui.Mods {}, .Dismiss)
+            // Keep the picked row inside a window of twelve.
+            let from = if s.pick >= 12 { s.pick - 11 } else { 0 }
+            v.col("list", ui.Box {}) { mut v =>
+                for i in from..std.num.min(from + 12, s.items.len()) {
+                    let it = s.items[i]
+                    v.col_ix(i, ui.Box { h: .Fixed(32.0), style: if i == s.pick { on } else { off } }) { mut v =>
+                        v.on_click(.Pick(.Some(i)))
+                        v.row("r", ui.Box { h: .Fixed(30.0), align: .Center, pad: ui.Insets { left: 10.0, right: 10.0 } }) { mut v =>
+                            v.text("l", it.label, bright)
+                            v.space()
+                            v.text("k", it.hint, dim)
+                        }
+                    }
+                }
+                if s.items.is_empty() && !(s.ask is .Goto | .NewFile | .NewFolder | .Rename | .CopyFile | .SaveAs) { v.text("none", "Keine Treffer", dim) }
+            }
+        }
+    }
+}

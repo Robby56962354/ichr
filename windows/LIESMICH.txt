@@ -1,0 +1,12 @@
+﻿Ichr für Windows (x86-64, Windows 10 ab 1809 oder 11)
+
+1. Die ZIP-Datei ganz entpacken und den Ordner Ichr zusammenlassen.
+2. ichr.exe starten. Das Programm ist nicht signiert. Meldet sich SmartScreen, geht es über "Weitere Informationen", "Trotzdem ausführen".
+3. Strg+Umschalt+O öffnet einen Ordner, F4 das Terminal, Strg+Umschalt+A einen Agenten.
+
+Prüfen, Starten und Testen brauchen Blood für Windows. Git wird benutzt, wenn es installiert ist.
+Einstellungen: %APPDATA%\Ichr   Zwischendateien: %LOCALAPPDATA%\Ichr
+
+Wenn man einen externen Programmieragenten startet, kann dieser Inhalte an seinen Anbieter senden.
+
+Die Lizenz von Ichr steht in LICENSE, die Hinweise zu fremden Bestandteilen in THIRD_PARTY_NOTICES.md und im Ordner licenses.

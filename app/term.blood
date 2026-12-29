@@ -1,0 +1,593 @@
+/// Terminals in the dock, and what programs in them can do with the editor: show code, and change files.
+namespace ichr
+
+pub struct Term {
+    id: u64
+    name: str
+    pane: ui.terminal.PaneState
+    /// The running program; empty once it has ended.
+    live: Vec<ui.terminal.LocalSession>
+    agent: bool = false
+    born: u64 = 0
+    /// It rang while another tab was showing.
+    rings: bool = false
+}
+
+/// What an agent has to know to use the editor.
+pub const AGENT_NOTE: str = "Du läufst im Terminal des Editors Ichr. Die Person sieht den Editor direkt über dem Terminal. Mit dem Befehl `ichr zeige DATEI:VON-BIS \"kurzer Hinweis\"` öffnest du dort eine Stelle und markierst sie. Nutze ihn, wenn du über Code sprichst oder etwas erklärst, statt lange Ausschnitte ins Terminal zu schreiben. Dateien, die du änderst, öffnet der Editor von selbst."
+
+fn self_dir() -> str needs { std.sys.Process } {
+    let me = slash(std.sys.Process.self_path() ?? "")
+    parent_of(me) catch { std.NotFound { .. } => "." }
+}
+
+/// What parts the folders in `PATH`.
+fn path_gap() -> str { if on_windows() { ";" } else { ":" } }
+
+/// Folders with programs: `PATH`, and places installers use that a desktop session often misses.
+fn bin_dirs() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = home_folder()
+    let out: Vec<str> = []
+    for d in (std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin").split(path_gap()) { if !d.is_empty() { out.push(d.clone()) } }
+    if home.is_empty() { return out }
+    let own: Vec<str> = [".local/bin", ".blood/bin", "go/bin", "AppData/Roaming/npm"]
+    // Many installers keep a folder of their own, such as `.name/bin`.
+    for e in try { std.sys.Fs.list(home)? } catch { std.sys.IoError { .. } => [] } {
+        if e.kind is .Dir && e.name.starts_with(".") && is_folder("$home/${e.name}/bin") { own.push("${e.name}/bin") }
+    }
+    for d in own {
+        let full = "$home/$d"
+        let known = false
+        for o in out { if o == full { known = true } }
+        if !known { out.push(full) }
+    }
+    out
+}
+
+/// Where the program `name` is: a path as it stands, anything else looked up in the usual folders; "" when it is missing.
+fn find_program(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let n = slash(name)
+    if n.starts_with("~/") { n = "${home_folder()}${n[1..n.len()].clone()}" }
+    if n.contains("/") {
+        n = join_path(root, n)
+        if there(n) && !is_folder(n) { return n }
+        let dir = parent_of(n) catch { std.NotFound { .. } => return "" }
+        return if on_windows() { program_in(dir, base_name(n)) } else { "" }
+    }
+    for d in bin_dirs() {
+        // With its ending written out, or without.
+        if on_windows() && n.contains(".") && there("$d/$n") { return slash("$d/$n") }
+        let p = program_in(d, n)
+        if !p.is_empty() { return p }
+    }
+    ""
+}
+
+/// Splits a command into words at spaces; `"` keeps words together.
+pub fn split_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let open = false
+    let any = false
+    let from: u64 = 0
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == 34u8 || (c == 32u8 && !open) {
+            word.push(line[from..i])
+            from = i + 1
+            if c == 34u8 { open = !open; any = true } else { if any || !word.is_empty() { out.push(word.clone()) }; word = ""; any = false }
+        }
+    }
+    word.push(line[from..line.len()])
+    if any || !word.is_empty() { out.push(word) }
+    out
+}
+
+fn to_byte(c: f32) -> u8 {
+    let best: u8 = 0u8
+    let off: f32 = 9.0
+    for i in 0..256 {
+        let d = (ui.Color.srgb(i.to_u8(), 0u8, 0u8, 1.0).r - c).abs()
+        if d < off { off = d; best = i.to_u8() }
+    }
+    best
+}
+
+fn paint(c: ui.Color) -> vt.Rgb { vt.Rgb { r: to_byte(c.r), g: to_byte(c.g), b: to_byte(c.b) } }
+
+/// The terminal's colours in the current look.
+fn State.term_theme(s: State) -> (ui.terminal.Theme, ui.terminal.ThemeKind) {
+    let p = Palette.of(s.look, s.paints)
+    let kind = if s.look is .White { ui.terminal.ThemeKind.Light } else { ui.terminal.ThemeKind.Dark }
+    let t = ui.terminal.Theme.for_kind(kind)
+    t.fg = paint(p.fg)
+    t.bg = paint(p.bg)
+    t.cursor = paint(p.accent)
+    t.cursor_text = paint(p.bg)
+    t.selection_bg = paint(p.sel)
+    t.selection_alpha = 0.9
+    t.link_color = paint(p.func)
+    (t, kind)
+}
+
+pub fn State.recolor(mut s: State) {
+    if s.terms.is_empty() { return }
+    let (t, kind) = s.term_theme()
+    for x in mut s.terms { x.pane.set_custom_theme(t.clone(), kind) }
+}
+
+/// Folder where `ichr zeige` leaves its requests for this window.
+fn State.post_dir(mut s: State) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.post.is_empty() {
+        let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+        if on_windows() { base = "${local_data()}/run" } else if !base.starts_with("/") || !is_folder(base) { base = cache_folder() }
+        if base.is_empty() { return "" }
+        // Folders of windows that ended without tidying up.
+        if on_windows() || is_folder("/proc/sys") {
+            for e in try { std.sys.Fs.list(base)? } catch { std.sys.IoError { .. } => [] } {
+                if e.name.starts_with("ichr-") && !runs(std.num.parse_u64(e.name[5..e.name.len()]) ?? 0) { let _ = clear_away("$base/${e.name}") }
+            }
+        }
+        s.post = "$base/ichr-${std.sys.Process.pid()}"
+        if !own_folder(s.post) { s.fail_note("${s.post} lässt sich nicht anlegen"); s.post = "" }
+    }
+    s.post.clone()
+}
+
+/// Opens a tab in the dock that runs `program`.
+pub fn State.open_term(mut s: State, program: str, args: Vec<str>, name: str, agent: bool)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let post = s.post_dir()
+    let dirs = bin_dirs()
+    let me = self_dir()
+    let gap = path_gap()
+    let path = "${backslash(me)}$gap${std.text.join(dirs, gap)}"
+    let (w, h) = s.term_space()
+    let m = s.cell
+    let size = m.grid_for(w, h)
+    let (file, views) = start_line(program, [a.clone() for a in args])
+    let env: Vec<(str, str)> = [("PATH", path), ("ICHR_POST", post), ("TERM_PROGRAM", "Ichr")]
+    let made: Option<ui.terminal.LocalSession> = try {
+        Option.Some(ui.terminal.LocalSession.spawn_with_env(file, views, s.root, size, env)?)
+    } catch { std.sys.IoError { .. } => Option.None }
+    s.panel = true
+    let .Some(live) = move made else { s.fail_note("$program ließ sich nicht starten"); return }
+    let (theme, kind) = s.term_theme()
+    let pane = ui.terminal.PaneState.new(size.rows, size.cols, kind)
+    pane.set_custom_theme(move theme, kind)
+    pane.set_metrics(m, s.size - 1.0)
+    // Blinking would redraw the window twice a second for nothing.
+    pane.cursor_blink_enabled = false
+    pane.bold_face = s.bold
+    pane.restore_metadata("", s.root)
+    s.term_n += 1
+    s.terms.push(Term { id: s.term_n, name: name.clone(), pane: move pane, live: [move live], agent, born: ui.WindowHost.now_ns() })
+    s.term_at = .Some(s.terms.len() - 1)
+    s.in_term = true
+    s.fit_w = 0.0
+}
+
+pub fn State.open_shell(mut s: State) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if on_windows() { let (sh, args) = windows_shell(bin_dirs()); s.open_term(sh, args, "Terminal", false); return }
+    let sh = std.sys.Env.var("SHELL") ?? ""
+    if sh.is_empty() || !there(sh) { sh = if there("/bin/bash") { "/bin/bash" } else { "/bin/sh" } }
+    let none: Vec<str> = []
+    s.open_term(sh, none, "Terminal", false)
+}
+
+/// Starts the agent whose command is `line`; false when its program is missing.
+pub fn State.open_agent(mut s: State, line: str, name: str) -> bool needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let words = split_words(line)
+    if words.is_empty() { return false }
+    let program = find_program(s.root, words[0])
+    if program.is_empty() { s.fail_note("${words[0]} wurde nicht gefunden"); return false }
+    // Quotation marks do not survive every way to start a program on Windows.
+    let note = if on_windows() { std.text.replace(AGENT_NOTE, "\"", "'") } else { AGENT_NOTE.clone() }
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(std.text.replace(words[i], "{hinweis}", note)) }
+    s.note = ""
+    s.alarm = false
+    s.open_term(program, args, name, true)
+    true
+}
+
+/// Adds the hint for agents to the project's AGENTS.md, once.
+pub fn State.note_agents(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = join_path(s.root, "AGENTS.md")
+    let old = if there(path) { read_small(path) } else { Option.Some("") }
+    let .Some(t) = move old else { s.fail_note("AGENTS.md lässt sich nicht lesen"); return }
+    if t.contains("ichr zeige") { let _ = s.open_file(path); s.note = "Der Hinweis steht schon in AGENTS.md"; return }
+    let gap = if t.is_empty() { "" } else if t.ends_with("\n") { "\n" } else { "\n\n" }
+    let next = "$t$gap## Editor Ichr\n\n$AGENT_NOTE\n"
+    try { std.sys.Fs.write(path, std.bytes.of_str(next))? } catch { std.sys.IoError { .. } => { s.fail_note("AGENTS.md lässt sich nicht schreiben"); return } }
+    s.reload()
+    let _ = s.disk_look()
+    let _ = s.open_file(path)
+    s.note = "Hinweis in AGENTS.md eingetragen"
+    s.alarm = false
+}
+
+pub fn State.term_ix(s: State) -> Option<u64> {
+    if s.term_at is .Some(i) { if s.panel && i < s.terms.len() { return .Some(i) } }
+    .None
+}
+
+pub fn State.shut_term(mut s: State, i: u64) needs { pty.PtySys, std.os.Libc } {
+    if i >= s.terms.len() { return }
+    let t = s.terms.remove(i) catch { std.NotFound { .. } => return }
+    let Term { live, .. } = move t
+    for l in move live { let _ = l.kill_and_close() }
+    if s.term_at is .Some(k) {
+        s.term_at = if s.terms.is_empty() { .None } else if k > i || k >= s.terms.len() { .Some(k - 1) } else { .Some(k) }
+    }
+    if s.terms.is_empty() { s.in_term = false; s.panel = false }
+}
+
+pub fn State.shut_terms(mut s: State) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    while !s.terms.is_empty() { s.shut_term(0) }
+    if !s.post.is_empty() { let _ = clear_away(s.post) }
+}
+
+/// Hands input to the terminal that is showing.
+pub fn State.term_in(mut s: State, move input: ui.terminal.PaneInput, host: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(i) = s.term_ix() else { return }
+    if s.terms[i].live.is_empty() && input is .Key(k) { if k.key is .Enter { s.shut_term(i); return } }
+    let acts: Vec<ui.terminal.PaneAction> = []
+    s.terms[i].pane.handle_input(input, ui.WindowHost.now_ns(), mut acts)
+    s.term_do(i, move acts, host)
+}
+
+/// Carries out what a terminal asked for.
+fn State.term_do(mut s: State, i: u64, move acts: Vec<ui.terminal.PaneAction>, host: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let more: Vec<ui.terminal.PaneAction> = []
+    for a in move acts {
+        match move a {
+            .SendBytes(b) => if !s.terms[i].live.is_empty() { let _ = s.terms[i].live[0].send(b.view_of()) catch { std.sys.IoError { .. } => 0 } }
+            .ResizePty { size, pixels } => if !s.terms[i].live.is_empty() { let _ = try { s.terms[i].live[0].resize(size, pixels)?; true } catch { std.sys.IoError { .. } => false } }
+            .CopyText(t) => { let _ = ui.engine.host_clipboard_write(host, t) }
+            .RequestPaste => if ui.engine.host_clipboard_read(host) is .Some(t) {
+                if !t.is_empty() { s.terms[i].pane.handle_input(.Paste(t), ui.WindowHost.now_ns(), mut more) }
+            }
+            .OpenLink(to) => match move to {
+                .File { path, line, col } => {
+                    let full = join_path(s.root, path)
+                    if is_folder(full) { s.unfold_to(full) } else { s.visit(full, line ?? 1, col ?? 1); s.in_term = false }
+                }
+                .Url(u) => s.browse(u)
+            }
+            .TitleChanged(t) => if !s.terms[i].agent && !t.is_empty() { s.terms[i].name = short_title(t) }
+            .Bell => if s.term_ix() is .Some(k) && k == i {} else { s.terms[i].rings = true }
+            _ => {}
+        }
+    }
+    for a in move more { if a is .SendBytes(b) { if !s.terms[i].live.is_empty() { let _ = s.terms[i].live[0].send(b.view_of()) catch { std.sys.IoError { .. } => 0 } } } }
+}
+
+/// Shells announce `user@host: folder`; the folder is what tells tabs apart.
+fn short_title(t: str) -> str {
+    let from: u64 = 0
+    if find_in(t, "@", 0) is .Some(_) { if find_in(t, ":", 0) is .Some(k) { from = k + 1 } }
+    let r = std.text.trim(t[from..t.len()])
+    // Windows announces the program with its whole path.
+    if on_windows() && has_drive(r) { r = base_name(slash(r)) }
+    if r.len() > 28 { r = base_name(r) }
+    if r.is_empty() || r.len() > 40 { "Terminal" } else { r }
+}
+
+fn State.browse(mut s: State, url: str) needs { std.sys.Fs, std.sys.Process } {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return }
+    let cmd = std.sys.command(if on_windows() { "rundll32.exe" } else if there("/usr/bin/open") { "/usr/bin/open" } else { "xdg-open" })
+    if on_windows() { std.sys.arg(mut cmd, "url.dll,FileProtocolHandler") }
+    std.sys.arg(mut cmd, url)
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        let child = std.sys.spawn_io(cmd, how)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => {}
+            .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) }
+        }
+    } catch { std.sys.IoError { .. } => s.fail_note("Der Browser ließ sich nicht öffnen") }
+}
+
+/// Takes in what the program of terminal `id` has written.
+pub fn State.term_read(mut s: State, id: u64, host: u64) -> bool
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let at: Option<u64> = .None
+    for i in 0..s.terms.len() { if s.terms[i].id == id { at = .Some(i) } }
+    let .Some(i) = at else { return false }
+    let now = ui.WindowHost.now_ns()
+    let acts: Vec<ui.terminal.PaneAction> = []
+    let over = false
+    let got = std.bytes.Bytes.new()
+    if !s.terms[i].live.is_empty() {
+        let _ = s.terms[i].live[0].flush_tx() catch { std.sys.IoError { .. } => 0 }
+        for _n in 0..8 {
+            match s.terms[i].live[0].poll_read(mut got) catch { std.sys.IoError { .. } => ui.terminal.PollRead.Eof } {
+                .Ready(_) => {}
+                .Pending => break
+                .Eof => { over = true; break }
+            }
+        }
+    }
+    let news = got.len() > 0 || over
+    if news { s.busy_at = now }
+    if got.len() > 0 { s.terms[i].pane.feed_deferred(got.view_of(), now, mut acts) }
+    s.term_do(i, move acts, host)
+    if over { s.term_over(i) }
+    news
+}
+
+/// How long the window may sleep between turns. Windows has no wake-up for a terminal's output, so it is asked often while something runs there.
+pub fn State.rest_ms(s: State) -> u64 {
+    if s.terms.is_empty() { return 1_500 }
+    if !on_windows() { return 300 }
+    if s.now < s.busy_at + 2_000_000_000 { 12 } else { 60 }
+}
+
+/// Tidies up after the program of terminal `i` has ended.
+fn State.term_over(mut s: State, i: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let gone = std.mem.take(mut s.terms[i].live)
+    let fine = true
+    for l in move gone { fine = l.close().is_success() }
+    // A shell goes with its tab, unless it failed right at the start and has something to say.
+    if !s.terms[i].agent && (fine || ui.WindowHost.now_ns() > s.terms[i].born + 1_500_000_000) { s.shut_term(i); return }
+    let none: Vec<ui.terminal.PaneAction> = []
+    s.terms[i].pane.feed(if fine { "\r\n[beendet, Eingabetaste schließt]" } else { "\r\n[mit Fehler beendet, Eingabetaste schließt]" }, ui.WindowHost.now_ns(), mut none)
+}
+
+/// Lets the showing terminal do what time asks for: blink, publish output, settle a new size.
+pub fn State.term_tick(mut s: State, host: u64)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(i) = s.term_ix() else { return }
+    let acts: Vec<ui.terminal.PaneAction> = []
+    s.terms[i].pane.tick(ui.WindowHost.now_ns(), mut acts)
+    s.term_do(i, move acts, host)
+}
+
+/// Height of the dock, never so tall that the text above it vanishes.
+pub fn State.dock(s: State) -> f32 { std.num.clamp(s.dock_h, 90.0, std.num.max(s.win_h - 220.0, 90.0)) }
+
+/// Room for the terminal's text in points.
+fn State.term_space(s: State) -> (f32, f32) {
+    let ox = if s.tree { TREE_W + 1.0 } else { 0.0 }
+    (std.num.max(s.win_w - ox, 80.0), s.dock() - DOCK_HEAD)
+}
+
+/// Runs between turns of the window. Returns whether something changed that has to be drawn.
+pub fn State.between(mut s: State, w: f32, h: f32, cell: ui.terminal.CellMetrics, host: u64) -> bool
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let news = false
+    s.now = ui.WindowHost.now_ns()
+    s.win_w = w
+    s.win_h = h
+    if s.term_ix() is .Some(i) {
+        s.terms[i].rings = false
+        s.terms[i].pane.mark_presented()
+        let on = s.in_term && s.ask is .None && s.menu is .None
+        let (tw, th) = s.term_space()
+        let acts: Vec<ui.terminal.PaneAction> = []
+        if cell != s.cell || s.fit_w != tw || s.fit_h != th || s.fit_id != s.terms[i].id {
+            if cell != s.cell { s.cell = cell; for t in mut s.terms { t.pane.set_metrics(cell, s.size - 1.0) } }
+            s.fit_w = tw
+            s.fit_h = th
+            s.fit_id = s.terms[i].id
+            s.terms[i].pane.handle_input(.Resize { width_pt: tw, height_pt: th }, s.now, mut acts)
+            news = true
+        }
+        if s.terms[i].pane.focused != on { s.terms[i].pane.handle_input(.Focus(on), s.now, mut acts); news = true }
+        s.term_do(i, move acts, host)
+    } else { s.cell = cell }
+    if on_windows() {
+        let ids: Vec<u64> = [t.id for t in s.terms]
+        for id in ids { if s.term_read(id, host) { news = true } }
+    }
+    let wait: u64 = if s.terms.is_empty() { 1_500_000_000 } else { 300_000_000 }
+    if s.now >= s.disk_at + wait {
+        s.disk_at = s.now
+        // Something left running in the background can hold the terminal open after its program has ended.
+        for i in 0..s.terms.len() {
+            if i >= s.terms.len() || s.terms[i].live.is_empty() { continue }
+            if s.terms[i].live[0].try_wait() is .Some(_) { let id = s.terms[i].id; let _ = s.term_read(id, host); if i < s.terms.len() && s.terms[i].id == id && !s.terms[i].live.is_empty() { s.term_over(i) }; news = true }
+        }
+        if s.requests() { news = true }
+        if s.disk_look() { news = true }
+    }
+    news
+}
+
+/// Answers what `ichr zeige` left in the post folder.
+fn State.requests(mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.post.is_empty() || s.terms.is_empty() { return false }
+    let got = try { std.sys.Fs.list(s.post)? } catch { std.sys.IoError { .. } => return false }
+    let names: Vec<str> = []
+    for e in got { if e.name.ends_with(".zeige") { names.push(e.name.clone()) } }
+    if names.is_empty() { return false }
+    names.sort()
+    for n in names {
+        let file = "${s.post}/$n"
+        let text = read_small(file) ?? ""
+        let _ = clear_away(file)
+        let l = text.lines()
+        if l.len() < 4 { continue }
+        let a = std.num.parse_u64(l[1]) ?? 0
+        let b = std.num.parse_u64(l[2]) ?? 0
+        s.present(l[0], a, b, l[3])
+    }
+    true
+}
+
+/// Opens `path` with lines `a` to `b` marked; the focus stays where it is.
+fn State.present(mut s: State, path: str, a: u64, b: u64, said: str) needs { std.sys.Fs, std.sys.Process } {
+    if !s.open_file(path) { return }
+    let i = s.active
+    if a > 0 {
+        let from = std.num.min(a - 1, s.tabs[i].lines() - 1)
+        let to = std.num.min(std.num.max(b, a) - 1, s.tabs[i].lines() - 1)
+        let end = s.tabs[i].line_start(to) + s.tabs[i].line(to).len()
+        let start = s.tabs[i].line_start(from)
+        s.tabs[i].more.clear()
+        s.tabs[i].place(end, false)
+        s.tabs[i].place(start, true)
+        s.middle()
+    }
+    s.choosing = false
+    s.note = if said.is_empty() { "Gezeigt: ${s.shown(path)}${if a > 0 { ":$a" } else { "" }}" } else { said.clone() }
+    s.alarm = false
+    s.settle()
+}
+
+/// Nanoseconds of the last change of `path`, 0 when it is gone.
+pub fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Notices files that another program changed: reloads open ones and, while a program in the terminal works, opens what it changed.
+pub fn State.disk_look(mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let news = false
+    // Newest change so far: time, path and the first line that differs.
+    let fresh: (i64, str, u64) = (0, "", 0)
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].path.is_empty() { continue }
+        let path = s.tabs[i].path.clone()
+        let t = stamp_of(path)
+        if t == 0 || t == s.tabs[i].stamp { continue }
+        let text = try { text_of(path, FILE_MAX)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        s.tabs[i].stamp = t
+        if text == s.tabs[i].saved { continue }
+        news = true
+        if s.tabs[i].dirty {
+            s.tabs[i].clash = true
+            s.note = "${s.tabs[i].name} hat ein anderes Programm geändert. Beim Speichern fragt Ichr nach."
+            s.alarm = true
+            continue
+        }
+        let line = s.tabs[i].reload(text)
+        if t > fresh.0 { fresh = (t, path, line) }
+    }
+    // The whole project is only searched while a terminal is at work.
+    if !s.terms.is_empty() && (s.seen_files.is_empty() || s.now < s.busy_at + 6_000_000_000) {
+        let first = s.seen_files.is_empty() || s.seen_root != s.root
+        if first { s.seen_files.clear(); s.seen_root = s.root.clone() }
+        s.walk()
+        let grown = false
+        for n in 0..std.num.min(s.files.len(), 4_000) {
+            let path = join_path(s.root, s.files[n])
+            let t = stamp_of(path)
+            let old = s.seen_files.get(path) ?? 0
+            if t == old { continue }
+            let _ = s.seen_files.insert(path.clone(), t)
+            if first { continue }
+            grown = true
+            let open = false
+            for b in s.tabs { if b.path == path { open = true } }
+            if !open && t > fresh.0 { fresh = (t, path, 0) }
+        }
+        if grown { s.reload(); s.git_files(); news = true }
+    }
+    // What Git ignores, such as logs and build results, stays closed.
+    let known = s.branch.is_empty() || fresh.2 > 0
+    for t in s.touched { if fresh.1 == t.0 || fresh.1.starts_with("${t.0}/") { known = true } }
+    if fresh.0 > 0 && known && s.follow && s.in_term && s.ask is .None && s.menu is .None && !s.terms.is_empty() { s.show_change(fresh.1, fresh.2) }
+    if news { s.settle() }
+    news
+}
+
+fn State.show_change(mut s: State, path: str, line: u64) needs { std.sys.Fs, std.sys.Process } {
+    if read_small(path) is .None { return }
+    let keep = s.picked.clone()
+    if !s.open_file(path) { s.picked = keep; s.note = ""; s.alarm = false; return }
+    let i = s.active
+    let at = line
+    if at == 0 {
+        s.tabs[i].compare()
+        for k in 0..s.tabs[i].marks.len() { if !(s.tabs[i].marks[k] is .Same) { at = k + 1; break } }
+    }
+    let p = s.tabs[i].at(if at > 0 { at - 1 } else { 0 }, 0)
+    s.tabs[i].place(p, false)
+    s.middle()
+    s.note = "Geändert: ${s.shown(path)}"
+    s.alarm = false
+}
+
+/// Brings colours and Git marks of the showing file up to date outside a message.
+fn State.settle(mut s: State) {
+    if s.active < s.tabs.len() {
+        let to = s.tabs[s.active].top + 700
+        s.tabs[s.active].highlight(to)
+    }
+    s.look_around()
+}
+
+/// Takes over `text` from the disk as one step that can be undone; returns the first line that differs, from 1.
+pub fn Buffer.reload(mut b: Buffer, text: str) -> u64 {
+    let old = b.doc.to_str()
+    let lo: u64 = 0
+    let n = std.num.min(old.len(), text.len())
+    while lo < n && old.byte(lo) == text.byte(lo) { lo += 1 }
+    while lo > 0 && old.byte(lo - 1) != 10u8 { lo -= 1 }
+    let a = old.len()
+    let z = text.len()
+    while a > lo && z > lo && old.byte(a - 1) == text.byte(z - 1) { a -= 1; z -= 1 }
+    // Whole lines keep the cut clear of the middle of a character.
+    while a < old.len() && old.byte(a) != 10u8 { a += 1; z += 1 }
+    let (line, col) = b.pos(b.caret)
+    let top = b.top
+    b.more.clear()
+    let _ = b.replace(lo, a, text[lo..z], .Block)
+    let at = b.at(std.num.min(line, b.lines() - 1), col)
+    b.place(at, false)
+    b.top = std.num.min(top, b.lines() - 1)
+    b.mark_saved()
+    b.clash = false
+    b.line_of(lo) + 1
+}
+
+/// `ichr zeige DATEI[:VON[-BIS]] [HINWEIS]`, run inside the editor's terminal.
+pub fn send_request(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let post = std.sys.Env.var("ICHR_POST") ?? ""
+    if post.is_empty() || !is_folder(post) { std.sys.Stdio.eprintln("Das geht nur in einem Terminal, das in Ichr läuft."); return 1u8 }
+    if words.is_empty() { std.sys.Stdio.eprintln("Aufruf: ichr zeige DATEI[:VON[-BIS]] [\"Hinweis\"]"); return 2u8 }
+    let cwd = work_folder()
+    let (name, a, b) = place_of(words[0])
+    let path = std.path.normalize(join_path(cwd, name))
+    if !there(path) || is_folder(path) { std.sys.Stdio.eprintln("$path gibt es nicht"); return 1u8 }
+    let said: Vec<str> = []
+    for i in 1..words.len() { said.push(std.text.replace(words[i], "\n", " ")) }
+    let id = "${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
+    try { std.sys.Fs.write_atomic("$post/$id.zeige", "$path\n$a\n$b\n${std.text.join(said, " ")}\n")? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Ichr ist von hier aus nicht zu erreichen"); return 1u8 }
+    }
+    std.sys.Stdio.write_out("In Ichr geöffnet: $path${if a > 0 { ":$a-$b" } else { "" }}\n") catch { std.sys.IoError { .. } => return 1u8 }
+    0u8
+}
+
+/// Splits `file:12-20`, `file:12` or `file:12:3` into the file and its lines; 0 stands for none.
+pub fn place_of(word: str) -> (str, u64, u64) {
+    let parts = word.split(":")
+    if parts.len() < 2 { return (word.clone(), 0, 0) }
+    let last = parts.len() - 1
+    // A third number is a column, as compilers print it.
+    if last >= 2 && (std.num.parse_u64(parts[last]) ?? 0) > 0 && (std.num.parse_u64(parts[last - 1]) ?? 0) > 0 { last -= 1 }
+    let range = parts[last].split("-")
+    let a = std.num.parse_u64(range[0]) ?? 0
+    if a == 0 { return (word.clone(), 0, 0) }
+    let b = if range.len() > 1 { std.num.parse_u64(range[1]) ?? a } else { a }
+    let name = parts[0].clone()
+    for i in 1..last { name.push(":"); name.push(parts[i]) }
+    (name, a, std.num.max(a, b))
+}
+
+/// The terminal's key for a key of the window.
+pub fn term_key(key: ui.KeyIn) -> Option<vt.Key> {
+    match key {
+        .Tab => .Some(.Tab), .Enter => .Some(.Enter), .Escape => .Some(.Escape), .Backspace => .Some(.Backspace)
+        .Space => .Some(.Char(32u32)), .Insert => .Some(.Insert), .Delete => .Some(.Delete)
+        .Home => .Some(.Home), .End => .Some(.End), .PageUp => .Some(.PageUp), .PageDown => .Some(.PageDown)
+        .Left => .Some(.Left), .Right => .Some(.Right), .Up => .Some(.Up), .Down => .Some(.Down)
+        .F { n } => .Some(.F(n))
+        .Char { ch } => .Some(.Char(ch))
+        .Hotkey { .. } => .None
+    }
+}

@@ -1,0 +1,973 @@
+/// What each message does. Everything that touches the disk, the clipboard or a process is here.
+namespace ichr
+
+pub enum Msg {
+    Cmd(Cmd)
+    Key { key: ui.KeyIn, mods: ui.Mods, rows: u64, cols: u64 }
+    Text { text: str, rows: u64, cols: u64 }
+    Press { line: u64, col: u64, clicks: u32, extend: bool }
+    Drag { line: u64, col: u64, rows: u64, cols: u64 }
+    Drop
+    Wheel { down: i64, right: i64, rows: u64 }
+    Node(u64), Tab(u64), Shut(u64)
+    Query(str), Move(i64), Pick(Option<u64>), Dismiss
+    FindText(str), WithText(str), FindGo(bool), ReplaceOne, ReplaceAll, FindClose
+    Line(u64)
+    Poll(u64)
+    Start
+    Close
+    /// Opens a menu of the menu bar, or shuts the open one.
+    Menu(Option<u64>)
+    Popup { which: u64, node: Option<u64>, x: f32, y: f32 }
+    RowAt(u64), RowPick(u64)
+    CompPick(u64)
+    Exact, Whole
+    Hit(u64)
+    Root
+    Prefix
+    /// A press in the other pane, which takes the focus.
+    Across { line: u64, col: u64 }
+    AcrossWheel(i64)
+    AddCursor { line: u64, col: u64 }
+    Mini(u64)
+    LookAt(Look), LookTake(Option<Look>), LookAsk
+    TermIn(ui.terminal.PaneInput), TermRead(u64), TermTick
+    /// Shows terminal `i`, or the output.
+    DockTab(Option<u64>), TermClose(u64), DockHide, DockSize(f32)
+}
+
+pub const WIN: ui.app.Main = ui.app.MAIN
+
+pub fn code_id() -> ui.Id { ui.key("root").child("main").child("body").child("center").child("panes").child("code") }
+pub fn term_id() -> ui.Id { ui.key("root").child("main").child("body").child("center").child("panel").child("term") }
+/// Where the keys go when no box is open.
+pub fn State.home(s: State) -> ui.Id { if s.in_term && s.term_ix() is .Some(_) { term_id() } else { code_id() } }
+pub fn ask_id() -> ui.Id { ui.key("root").child("ask").child("box").child("query") }
+pub fn find_id() -> ui.Id { ui.key("root").child("main").child("body").child("center").child("finder").child("r1").child("a").child("find") }
+
+pub fn there(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    // `stat` looks at a link itself, so links are followed first.
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+fn skipped(name: str) -> bool {
+    name.starts_with(".") || name == "target" || name == "node_modules"
+}
+
+fn listing(dir: str, depth: u64) -> Vec<Node> needs { std.sys.Fs, std.sys.Process } {
+    let dirs: Vec<Node> = []
+    let files: Vec<Node> = []
+    let got = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for e in got {
+        if skipped(e.name) { continue }
+        let path = join_path(dir, e.name)
+        let is_dir = match e.kind { .Dir => true, .Symlink => is_folder(path), _ => false }
+        let n = Node { path, name: e.name.clone(), depth, dir: is_dir }
+        if is_dir { dirs.push(move n) } else { files.push(move n) }
+    }
+    dirs.append_move(move files)
+    dirs
+}
+
+/// Redraws the tree from disk, keeping open folders open.
+pub fn State.reload(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    let open: Set<str> = Set.new()
+    for n in s.nodes { if n.open { let _ = open.insert(n.path.clone()) } }
+    s.nodes = listing(s.root, 0)
+    let i: u64 = 0
+    while i < s.nodes.len() {
+        if s.nodes[i].dir && open.contains(s.nodes[i].path) { s.expand(i) }
+        i += 1
+    }
+}
+
+fn State.expand(mut s: State, i: u64) needs { std.sys.Fs, std.sys.Process } {
+    let kids = listing(s.nodes[i].path, s.nodes[i].depth + 1)
+    s.nodes[i].open = true
+    let out: Vec<Node> = []
+    let at: u64 = 0
+    let old = std.mem.take(mut s.nodes)
+    for n in move old {
+        out.push(move n)
+        if at == i { out.append_move(std.mem.take(mut kids)) }
+        at += 1
+    }
+    s.nodes = move out
+}
+
+fn State.collapse(mut s: State, i: u64) {
+    s.nodes[i].open = false
+    let d = s.nodes[i].depth
+    let end = i + 1
+    while end < s.nodes.len() && s.nodes[end].depth > d { end += 1 }
+    let out: Vec<Node> = []
+    let at: u64 = 0
+    let old = std.mem.take(mut s.nodes)
+    for n in move old {
+        if at <= i || at >= end { out.push(move n) }
+        at += 1
+    }
+    s.nodes = move out
+}
+
+/// Every file under the open folder, for the file finder. Links are not followed.
+fn State.walk(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    s.files.clear()
+    let todo: Vec<str> = [s.root.clone()]
+    let at: u64 = 0
+    while at < todo.len() && at < 5_000 && s.files.len() < 20_000 {
+        let dir = todo[at].clone()
+        at += 1
+        let got = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+        for e in got {
+            if skipped(e.name) { continue }
+            let path = join_path(dir, e.name)
+            match e.kind { .Dir => todo.push(move path), .File => s.files.push(s.shown(path)), _ => {} }
+        }
+    }
+}
+
+pub fn State.open_file(mut s: State, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    s.picked = path.clone()
+    for i in 0..s.tabs.len() { if s.tabs[i].path == path { s.active = i; return true } }
+    if size_of(path) > FILE_MAX { s.fail_note("${s.shown(path)} ist größer als ${FILE_MAX / 1_000_000} MB"); return false }
+    let text: Option<str> = try { Option.Some(text_of(path, FILE_MAX)?) } catch {
+        std.sys.IoError { .. } => { s.note = "${s.shown(path)} lässt sich nicht öffnen"; s.alarm = true; Option.None }
+        std.Malformed { .. } => { s.note = "${s.shown(path)} ist keine UTF-8-Textdatei"; s.alarm = true; Option.None }
+    }
+    let .Some(t) = move text else { return false }
+    s.tabs.push(Buffer.new(path, move t))
+    s.active = s.tabs.len() - 1
+    let last = s.active
+    s.git_base(last)
+    s.tabs[last].stamp = stamp_of(path)
+    s.note = ""
+    s.alarm = false
+    true
+}
+
+pub fn State.open_root(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+    s.root = path.clone()
+    s.nodes.clear()
+    s.picked = ""
+    s.reload()
+    s.find_branch()
+    s.git_files()
+    s.learn()
+}
+
+fn State.save_to(mut s: State, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if s.active >= s.tabs.len() { return false }
+    let text = s.tabs[s.active].doc.to_str()
+    // `write` keeps an existing file's permissions; new files get the usual ones from `write_atomic`.
+    // Both replace the file at the end of a link, so the link itself stays.
+    let ok = try {
+        let real = if there(path) { std.sys.Fs.resolve(path)? } else { path.clone() }
+        if !there(path) { std.sys.Fs.make_dir_all(parent_of(path) catch { std.NotFound { .. } => s.root.clone() })? }
+        if there(path) { std.sys.Fs.write(real, std.bytes.of_str(text))? } else { std.sys.Fs.write_atomic(real, text)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { s.note = "${s.shown(path)} ließ sich nicht speichern"; s.alarm = true; return false }
+    if s.tabs[s.active].path != path {
+        s.tabs[s.active].path = path.clone()
+        s.tabs[s.active].name = base_name(path)
+        s.tabs[s.active].lang = lang_of(s.tabs[s.active].name)
+        s.tabs[s.active].lex.clear()
+        s.reload()
+    }
+    s.tabs[s.active].mark_saved()
+    s.tabs[s.active].stamp = stamp_of(path)
+    s.tabs[s.active].clash = false
+    if !s.seen_files.is_empty() { let _ = s.seen_files.insert(path.clone(), s.tabs[s.active].stamp) }
+    s.relearn(path)
+    s.note = "${s.shown(path)} gespeichert"
+    s.alarm = false
+    true
+}
+
+fn State.save(mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.active >= s.tabs.len() { return false }
+    let path = s.tabs[s.active].path.clone()
+    if path.is_empty() { s.show(.SaveAs); return false }
+    let _ = s.disk_look()
+    if s.tabs[s.active].clash { s.show(.Clash); return false }
+    s.save_to(path)
+}
+
+/// Saves every changed file that already has a name, as the compiler reads from disk.
+fn State.save_named(mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let keep = s.active
+    let ok = true
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].dirty && !s.tabs[i].path.is_empty() {
+            s.active = i
+            let path = s.tabs[i].path.clone()
+            if s.tabs[i].clash { ok = false; s.fail_note("${s.tabs[i].name} hat ein anderes Programm geändert. Bitte einzeln speichern."); continue }
+            if !s.save_to(path) { ok = false }
+        }
+    }
+    s.active = keep
+    ok
+}
+
+fn State.drop_tab(mut s: State, i: u64) {
+    if i >= s.tabs.len() { return }
+    if !s.tabs[i].path.is_empty() { s.closed.push(s.tabs[i].path.clone()) }
+    if s.side is .Some(k) { s.side = if k == i || s.tabs.len() < 2 { .None } else if k > i { .Some(k - 1) } else { .Some(k) }; if s.side is .None { s.right = false } }
+    let _ = s.tabs.remove(i) catch { std.NotFound { .. } => return }
+    if s.active > i || (s.active > 0 && s.active >= s.tabs.len()) { s.active -= 1 }
+}
+
+pub fn State.show(mut s: State, ask: Ask) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    s.ask = ask
+    s.query = ""
+    s.pick = 0
+    s.then = .None
+    match ask {
+        .Files => s.walk()
+        .SaveAs => {
+            let path = if s.active < s.tabs.len() { s.tabs[s.active].path.clone() } else { "" }
+            s.query = if path.is_empty() { "untitled.blood" } else { s.shown(path) }
+        }
+        .Folder => s.query = s.root.clone()
+        .OpenFile => s.query = "${s.root}/"
+        .NewFile | .NewFolder => { let d = s.home_dir(); s.query = if d == s.root { "" } else { "${s.shown(d)}/" } }
+        .Rename | .CopyFile => s.query = s.shown(s.picked)
+        _ => {}
+    }
+    s.refill()
+}
+
+fn State.refill(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let q = std.text.trim(s.query)
+    if on_windows() && s.ask is .OpenFile | .Folder | .SaveAs | .NewFile | .NewFolder | .Rename | .CopyFile { q = slash(q) }
+    let items: Vec<Item> = []
+    match s.ask {
+        .None => {}
+        .Commands => {
+            let names: Vec<str> = [c.name.clone() for c in COMMANDS]
+            for i in rank(names, q, 100) {
+                items.push(Item { label: names[i].clone(), hint: COMMANDS[i].keys.clone(), act: .Cmd(COMMANDS[i].cmd) })
+            }
+        }
+        .Files => {
+            for i in rank(s.files, q, 30) {
+                items.push(Item { label: s.files[i].clone(), act: .Open(join_path(s.root, s.files[i])) })
+            }
+        }
+        .Goto => {
+            let n = std.num.parse_u64(q) ?? 0
+            if n > 0 { items.push(Item { label: "Gehe zu Zeile $n", act: .Goto(n) }) }
+        }
+        .SaveAs => if !q.is_empty() {
+            let path = join_path(s.root, q)
+            let hint = if there(path) { "ersetzt die Datei" } else { "neue Datei" }
+            items.push(Item { label: "Speichern als $q", hint, act: .SaveTo(path) })
+        }
+        .Symbols => if s.active < s.tabs.len() {
+            let found: Vec<Sym> = []
+            index_source(s.tabs[s.active].doc.text(), "", false, mut found)
+            let names: Vec<str> = [y.word.clone() for y in found]
+            for i in rank(names, q, 200) {
+                let y = found[i]
+                if !(y.kind is .Field) { items.push(Item { label: if y.kind is .Method | .Variant { "${tail_of(y.owner)}.${y.word}" } else { y.word.clone() }, hint: "Zeile ${y.line}", act: .At { path: "", line: y.line } }) }
+            }
+        }
+        .NewFile => if !q.is_empty() { items.push(Item { label: "$q anlegen", hint: "Eingabe", act: .Create(join_path(s.root, q)) }) }
+        .NewFolder => if !q.is_empty() { items.push(Item { label: "$q anlegen", hint: "Eingabe", act: .CreateDir(join_path(s.root, q)) }) }
+        .Rename => if !q.is_empty() { items.push(Item { label: "Umbenennen in $q", hint: "Eingabe", act: .RenameTo(join_path(s.root, q)) }) }
+        .CopyFile => if !q.is_empty() { items.push(Item { label: "Duplizieren als $q", hint: "Eingabe", act: .CopyTo(join_path(s.root, q)) }) }
+        .Trash => { items.push(Item { label: "In den Papierkorb legen", act: .TrashIt }); items.push(Item { label: "Abbrechen", act: .Cancel }) }
+        .Project => if !s.query.is_empty() { items.push(Item { label: "Im Projekt nach „${s.query}“ suchen", hint: "Eingabe", act: .Search(s.query.clone()) }) }
+        .About => items.push(Item { label: "Schließen", act: .Cancel })
+        .OpenFile => {
+            let cut = q.len()
+            while cut > 0 && q.byte(cut - 1) != 47u8 { cut -= 1 }
+            let dir = if cut == 0 { if on_windows() { "C:/" } else { "/" } } else { q[0..cut].clone() }
+            let tail = q[cut..q.len()].clone()
+            for n in listing(dir, 0) {
+                if score(n.name, tail) is .Some(_) && items.len() < 200 { items.push(Item { label: n.name.clone(), hint: if n.dir { "Ordner" } else { "" }, act: .Open(n.path.clone()) }) }
+            }
+        }
+        .Folder => {
+            let base = if q.is_empty() { if on_windows() { "C:/" } else { "/" } } else { q.clone() }
+            if is_folder(base) {
+                items.push(Item { label: "$base öffnen", hint: "Eingabe", act: .Folder(base) })
+            }
+            // Offer the folders that complete the last part of the path.
+            let cut = q.len()
+            while cut > 0 && q.byte(cut - 1) != 47u8 { cut -= 1 }
+            let dir = if cut == 0 { if on_windows() { "C:/" } else { "/" } } else { q[0..cut].clone() }
+            let tail = q[cut..q.len()].clone()
+            for n in listing(dir, 0) {
+                if n.dir && n.path != q && score(n.name, tail) is .Some(_) && items.len() < 30 {
+                    items.push(Item { label: n.path.clone(), act: .Folder(n.path.clone()) })
+                }
+            }
+        }
+        .Close => {
+            items.push(Item { label: "Speichern und schließen", act: .SaveClose })
+            items.push(Item { label: "Schließen ohne zu speichern", act: .DropClose })
+            items.push(Item { label: "Abbrechen", act: .Cancel })
+        }
+        .Agents => {
+            let known = own_agents()
+            let same = false
+            for a in known {
+                if a.1 == q || a.0 == q { same = true }
+                if q.is_empty() || a.1 == q || score(a.0, q) is .Some(_) { items.push(Item { label: a.0.clone(), hint: a.1.clone(), act: .Agent { line: a.1.clone(), name: a.0.clone(), fresh: false } }) }
+            }
+            if !q.is_empty() && !same {
+                let words = split_words(q)
+                if !words.is_empty() { items.push(Item { label: "Starten und merken: $q", hint: "eigener Befehl", act: .Agent { line: q.clone(), name: base_name(slash(words[0])), fresh: true } }) }
+            }
+            items.push(Item { label: "Eigene Befehle bearbeiten", act: .Cmd(.AgentList) })
+        }
+        .Clash => {
+            items.push(Item { label: "Meine Fassung speichern", act: .TakeMine })
+            items.push(Item { label: "Fassung von der Platte laden", act: .TakeTheirs })
+            items.push(Item { label: "Abbrechen", act: .Cancel })
+        }
+        .Quit => {
+            items.push(Item { label: "Alles speichern und beenden", act: .SaveQuit })
+            items.push(Item { label: "Beenden ohne zu speichern", act: .DropQuit })
+            items.push(Item { label: "Abbrechen", act: .Cancel })
+        }
+    }
+    s.items = move items
+    if s.pick >= s.items.len() { s.pick = 0 }
+}
+
+fn quote_ok(path: str) -> bool { !path.is_empty() }
+
+/// Runs `blood VERB` in the open folder through `sh`, with its output in a file that `Poll` reads.
+fn State.start(mut s: State, verb: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    if !s.job.is_empty() { s.note = "blood ${s.job} läuft noch. Zuerst stoppen."; return }
+    if !s.save_named() { return }
+    if !s.quiet { s.panel = true; s.show_hits = false; s.term_at = .None; s.in_term = false }
+    s.out.clear()
+    s.diags.clear()
+    s.diag_at = 0
+    let home = home_folder()
+    if s.job_dir.is_empty() {
+        let base = if on_windows() { "${local_data()}/jobs" } else { cache_folder() }
+        if base.is_empty() { s.out.push("Kein Ordner für die Ausgabe: HOME ist nicht gesetzt"); return }
+        s.job_dir = "$base/${std.sys.Process.pid()}"
+    }
+    if !own_folder(s.job_dir) { s.out.push("${s.job_dir} lässt sich nicht anlegen"); return }
+    s.job_n += 1
+    let log = "${s.job_dir}/${s.job_n}.log"
+    // A small shell waits for `blood`: on TERM it ends its whole process group, and it leaves the exit code in a file.
+    let script = "umask 077; log=$$1; bin=$$2; shift 2; [ -x \"$$bin\" ] || bin=blood; trap 'trap \"\" TERM; kill -TERM 0' TERM; \"$$bin\" \"$$@\" >\"$$log\" 2>&1 </dev/null & c=$$!; wait $$c; r=$$?; [ $$r -gt 128 ] && wait $$c 2>/dev/null; echo $$r >\"$$log.tmp\"; mv \"$$log.tmp\" \"$$log.done\""
+    let cmd = std.sys.command(if on_windows() { std.sys.Process.self_path() catch { std.sys.IoError { .. } => "ichr.exe" } } else { "/bin/sh" })
+    let words: Vec<str> = if on_windows() { ["--job", log, blood_program(), verb.clone()] } else { ["-c", script, "ichr", log, "$home/.blood/bin/blood", verb.clone()] }
+    for a in move words { std.sys.arg(mut cmd, a) }
+    let shown = "blood $verb"
+    let single = !there(join_path(s.root, "package.blood")) && !there(join_path(s.root, "workspace.blood"))
+    if single && s.active < s.tabs.len() && quote_ok(s.tabs[s.active].path) {
+        // Outside a package only a single script can run.
+        std.sys.arg(mut cmd, s.tabs[s.active].path)
+        shown = "$shown ${s.shown(s.tabs[s.active].path)}"
+    }
+    std.sys.in_dir(mut cmd, s.root)
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let pid: u64 = try {
+        let child = std.sys.spawn_io(cmd, how)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(p) => p.to_u64()
+            .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child); 0 }
+        }
+    } catch { std.sys.IoError { .. } => 0 }
+    if pid == 0 { s.out.push("blood ließ sich nicht starten"); return }
+    s.job = verb.clone()
+    s.job_pid = pid
+    s.out.push("$$ $shown")
+    cmds.after(std.time.millis(80), .Poll(s.job_n))
+}
+
+fn State.poll(mut s: State, n: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process } {
+    if n != s.job_n || s.job.is_empty() { return }
+    let log = "${s.job_dir}/$n.log"
+    let end: Option<str> = try { Option.Some(text_of("$log.done", 100)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    // The newest part is enough of a very long log.
+    let text = std.text.from_utf8_lossy(newest_of(log, 400_000).view_of())
+    let head = if s.out.is_empty() { "" } else { s.out[0].clone() }
+    s.out.clear()
+    s.out.push(move head)
+    for l in text.lines() { s.out.push(l.clone()) }
+    if end is .Some(code) {
+        let c = std.text.trim(code)
+        // 127 without a word, or with the shell's own, means that there was no `blood` to run.
+        let missing = c == "127" && (std.text.trim(text).is_empty() || find_in(text, "not found", 0) is .Some(_))
+        s.out.push(if missing { "Blood wurde nicht gefunden. Installation: github.com/anomalyco/blood" } else if c == "0" { "Fertig" } else if c == "143" || c == "137" { "Gestoppt" } else { "Beendet mit Code $c" })
+        s.diags = parse_diags(s.out, s.root)
+        let stopped = c == "143" || c == "137"
+        s.note = if stopped { "blood ${s.job}: gestoppt" } else if missing { "Blood wurde nicht gefunden" } else if c == "0" { "blood ${s.job}: ok" } else if s.diags.is_empty() { "blood ${s.job}: Code $c" } else { "blood ${s.job}: ${s.diags.len()} Fehler" }
+        s.alarm = c != "0" && !stopped
+        s.reload()
+        s.job = ""
+        s.quiet = false
+        s.git_files()
+        let _ = clear_away(log)
+        let _ = clear_away("$log.done")
+    } else {
+        cmds.after(std.time.millis(120), .Poll(n))
+    }
+}
+
+fn State.stop(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.job.is_empty() { return }
+    if on_windows() {
+        end_tree(s.job_pid)
+        // Nobody is left to write the exit code.
+        std.sys.write_text("${s.job_dir}/${s.job_n}.log.done", "143\n") catch { std.sys.IoError { .. } => s.fail_note("blood ließ sich nicht stoppen") }
+        return
+    }
+    std.sys.Process.kill(s.job_pid, 15) catch { std.os.Errno { .. } => s.fail_note("blood ließ sich nicht stoppen") }
+}
+
+/// Ends a running job and clears its folder when the window closes.
+pub fn State.shutdown(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    s.stop()
+    if !s.job_dir.is_empty() { let _ = clear_away(s.job_dir) }
+}
+
+/// A path with the home folder written as `~`.
+fn State.home_short(s: State, path: str) -> str needs { std.sys.Env } {
+    let home = home_folder()
+    if !home.is_empty() && path.starts_with("$home/") { "~${path[home.len()..path.len()].clone()}" } else { path.clone() }
+}
+
+fn State.visit(mut s: State, path: str, line: u64, col: u64) needs { std.sys.Fs, std.sys.Process } {
+    if !s.open_file(path) { return }
+    let at = s.tabs[s.active].at(if line > 0 { line - 1 } else { 0 }, if col > 0 { col - 1 } else { 0 })
+    s.tabs[s.active].place(at, false)
+    s.middle()
+}
+
+fn State.reveal(mut s: State) {
+    if s.active < s.tabs.len() { s.tabs[s.active].reveal(s.rows, s.cols) }
+}
+
+fn State.run(mut s: State, c: Cmd, host: u64, mut cmds: ui.Cmds<Msg>)
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let has = s.active < s.tabs.len()
+    let i = s.active
+    match c {
+        .New => { s.tabs.push(Buffer.new("", "")); s.active = s.tabs.len() - 1; cmds.focus(code_id()) }
+        .Save => if s.save() {
+            let own = conf_dir()
+            if s.tabs[s.active].path.starts_with("$own/") { s.load_own() }
+            let now = s.active
+            s.git_base(now)
+            s.git_files()
+            // Problems show up in the lines themselves, so the check runs without opening the panel.
+            let whole = there(join_path(s.root, "package.blood")) || there(join_path(s.root, "workspace.blood"))
+            if s.auto && s.job.is_empty() && whole && s.tabs[now].lang == "blood" { s.quiet = true; s.start("check", mut cmds) }
+        }
+        .SaveAs => if has { s.show(.SaveAs) }
+        .Files => s.show(.Files)
+        .OpenFolder => s.show(.Folder)
+        .Palette => s.show(.Commands)
+        .Goto => if has { s.show(.Goto) }
+        .CloseTab => if has { if s.tabs[i].dirty { s.show(.Close) } else { s.drop_tab(i) } }
+        .NextTab => if has { s.active = (i + 1) % s.tabs.len() }
+        .PrevTab => if has { s.active = (i + s.tabs.len() - 1) % s.tabs.len() }
+        .Undo => if has { let _ = s.tabs[i].undo() }
+        .Redo => if has { let _ = s.tabs[i].redo() }
+        .Copy | .Cut => if has {
+            // With nothing selected, the whole line is meant.
+            if !s.tabs[i].has_sel() { let l = s.tabs[i].line_of(s.tabs[i].caret); s.tabs[i].select_lines(l) }
+            let all = s.tabs[i].sels()
+            all.sort_by({ (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering => a.0.cmp(b.0) })
+            let parts: Vec<str> = []
+            for r in all { if r.0 != r.1 { parts.push(s.tabs[i].doc.text()[r.0..r.1].clone()) } }
+            let text = std.text.join(parts, "\n")
+            if !text.is_empty() && ui.engine.host_clipboard_write(host, text) && c is .Cut {
+                s.tabs[i].each({ mut b => let (lo, hi) = b.sel(); if lo != hi { let _ = b.replace(lo, hi, "", .Block) } })
+            }
+        }
+        .Paste => if has {
+            if ui.engine.host_clipboard_read(host) is .Some(text) {
+                s.tabs[i].each({ mut b => let (lo, hi) = b.sel(); let _ = b.replace(lo, hi, text, .Block) })
+            }
+        }
+        .SelectAll => if has { s.tabs[i].more.clear(); s.tabs[i].anchor = 0; s.tabs[i].caret = s.tabs[i].len(); return }
+        .Duplicate => if has { s.tabs[i].duplicate() }
+        .DeleteLine => if has { s.tabs[i].delete_lines() }
+        .Comment => if has { s.tabs[i].line_op(.Comment) }
+        .OpenFile => s.show(.OpenFile)
+        .Reopen => { let p = s.closed.pop() ?? ""; if !p.is_empty() { let _ = s.open_file(p) } }
+        .SaveAll => if s.save_named() { s.note = "Alles gespeichert"; s.alarm = false }
+        .CopyPath => {
+            let p = if has { s.tabs[i].path.clone() } else { s.picked.clone() }
+            if !p.is_empty() && ui.engine.host_clipboard_write(host, p) { s.note = "Pfad kopiert"; s.alarm = false }
+        }
+        .Indent => if has { s.tabs[i].line_op(.Indent) }
+        .Outdent => if has { s.tabs[i].line_op(.Outdent) }
+        .LineUp => if has { s.tabs[i].shift_lines(false) }
+        .LineDown => if has { s.tabs[i].shift_lines(true) }
+        .Join => if has { s.tabs[i].join() }
+        .Upper => if has { s.tabs[i].recase(true) }
+        .Lower => if has { s.tabs[i].recase(false) }
+        .ResetSize => s.size = 14.0
+        .SelectLine => if has { let l = s.tabs[i].line_of(s.tabs[i].caret); s.tabs[i].select_lines(l) }
+        .SelectWord => if has { let at = s.tabs[i].caret; s.tabs[i].select_word(at) }
+        .SelectTop => if has { s.tabs[i].go(.Top, true, 1) }
+        .SelectBottom => if has { s.tabs[i].go(.Bottom, true, 1) }
+        .FindNext | .FindPrev => if has && !s.find.is_empty() {
+            let o = Opts { exact: s.exact, whole: s.whole }
+            s.note = if s.tabs[i].find(s.find, c is .FindNext, false, o) { "" } else { "Kein Treffer für ${s.find}" }
+        }
+        .ProjectFind => { s.show(.Project); if has { let t = s.tabs[i].sel_text(); if !t.contains("\n") { s.query = move t; s.refill() } } }
+        .Symbols => if has { s.show(.Symbols) }
+        .Declaration => s.declaration()
+        .Suggest => s.offer(true)
+        .Reveal => if has && !s.tabs[i].path.is_empty() { s.tree = true; let p = s.tabs[i].path.clone(); s.unfold_to(p) }
+        .NewIn => s.show(.NewFile)
+        .FolderIn => s.show(.NewFolder)
+        .Rename => if !s.picked.is_empty() && s.picked != s.root { s.show(.Rename) }
+        .CopyFile => if !s.picked.is_empty() && !is_folder(s.picked) { s.show(.CopyFile) }
+        .Trash => if !s.picked.is_empty() && s.picked != s.root { s.show(.Trash) }
+        .About => s.show(.About)
+        .Find => if has {
+            s.finding = true
+            let t = s.tabs[i].sel_text()
+            if !t.is_empty() && !t.contains("\n") { s.find = move t }
+            cmds.focus(find_id())
+        }
+        .Check => { s.quiet = false; s.start("check", mut cmds) }
+        .Run => s.start("run", mut cmds)
+        .Test => s.start("test", mut cmds)
+        .Stop => s.stop()
+        .NextError => if !s.diags.is_empty() {
+            let at = s.diag_at % s.diags.len()
+            s.diag_at = at + 1
+            let path = s.diags[at].path.clone()
+            let (l, col) = (s.diags[at].line, s.diags[at].col)
+            let said = s.diags[at].text.clone()
+            s.visit(path, l, col)
+            s.note = move said
+            s.alarm = true
+            cmds.focus(code_id())
+        }
+        .Tree => s.tree = !s.tree
+        .Panel => if s.panel && s.term_at is .None { s.panel = false } else { s.panel = true; s.term_at = .None; s.in_term = false }
+        .Terminal => {
+            if s.term_ix() is .Some(_) && s.in_term { s.panel = false; s.in_term = false }
+            else if s.terms.is_empty() { s.open_shell() }
+            else { s.panel = true; if s.term_at is .None { s.term_at = .Some(s.terms.len() - 1) }; s.in_term = true }
+            cmds.focus(s.home())
+        }
+        .NewTerm => { s.open_shell(); cmds.focus(s.home()) }
+        .Agents => s.show(.Agents)
+        .AgentNote => s.note_agents()
+        .AgentList => s.open_own("agenten")
+        .Follow => { s.follow = !s.follow; s.note = if s.follow { "Was ein Agent ändert, geht im Editor auf" } else { "Änderungen von Agenten gehen nicht mehr von selbst auf" }; s.alarm = false }
+        .TermCopy => s.term_in(.Copy, host)
+        .TermPaste => s.term_in(.Paste(""), host)
+        .TermFind => s.term_in(.OpenFind, host)
+        .TermShut => if s.term_ix() is .Some(k) { s.shut_term(k); cmds.focus(s.home()) }
+        .Looks => s.choosing = true
+        .Styles => s.open_own("farben")
+        .Snippets => s.open_own("bausteine")
+        .Minimap => s.minimap = !s.minimap
+        .AutoCheck => { s.auto = !s.auto; s.note = if s.auto { "Prüfen beim Speichern ist an" } else { "Prüfen beim Speichern ist aus" }; s.alarm = false }
+        .SelectNext => if has { s.tabs[i].select_next() }
+        .CursorUp => if has { s.tabs[i].cursor_line(false) }
+        .CursorDown => if has { s.tabs[i].cursor_line(true) }
+        .Split => if has {
+            if s.side is .Some(_) { s.side = .None; s.right = false }
+            else { s.side = .Some(i); s.side_top = s.tabs[i].top; s.right = true }
+        }
+        .OtherPane => s.swap_panes()
+        .Bigger => s.size = std.num.min(s.size + 1.0, 30.0)
+        .Smaller => s.size = std.num.max(s.size - 1.0, 9.0)
+        .Quit => if s.dirty_count() > 0 { s.show(.Quit) } else { s.quit = true }
+    }
+    if !(s.ask is .None) { cmds.focus(ask_id()) }
+    else if !(c is .Goto | .Tree | .Panel | .Looks | .Bigger | .Smaller | .SelectAll) { s.reveal() }
+}
+
+fn State.act(mut s: State, host: u64, mut cmds: ui.Cmds<Msg>)
+    needs { WinShell, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    if s.pick >= s.items.len() { return }
+    let act = s.items[s.pick].act.clone()
+    s.ask = .None
+    if !(act is .Cmd(_) | .Cancel | .TakeMine | .TakeTheirs) { s.in_term = false }
+    cmds.focus(s.home())
+    match move act {
+        .Cmd(c) => s.run(c, host, mut cmds)
+        .Open(p) => if is_folder(p) {
+            s.ask = .OpenFile
+            s.query = "$p/"
+            s.pick = 0
+            s.refill()
+            cmds.focus(ask_id())
+        } else { let _ = s.open_file(p) }
+        .At { line, .. } => if s.active < s.tabs.len() {
+            let at = s.tabs[s.active].at(line - 1, 0)
+            s.tabs[s.active].place(at, false)
+            s.middle()
+        }
+        .Create(p) => s.create(p, false)
+        .CreateDir(p) => s.create(p, true)
+        .RenameTo(p) => s.move_to(p)
+        .CopyTo(p) => s.copy_to(p)
+        .TrashIt => s.trash()
+        .Search(q) => s.search(q)
+        .Agent { line, name, fresh } => { if s.open_agent(line, name) && fresh { s.keep_agent(name, line) }; cmds.focus(s.home()) }
+        .TakeMine => { let p = s.tabs[s.active].path.clone(); let _ = s.save_to(p) }
+        .TakeTheirs => {
+            let i = s.active
+            if read_small(s.tabs[i].path) is .Some(t) { let _ = s.tabs[i].reload(t); s.note = "Fassung von der Platte geladen"; s.alarm = false }
+        }
+        .Folder(p) => s.open_root(p)
+        .SaveTo(p) => {
+            let next = s.then
+            s.then = .None
+            if s.save_to(p) && next is .Some(c) { s.run(c, host, mut cmds) }
+        }
+        .Goto(n) => if s.active < s.tabs.len() {
+            let path = s.tabs[s.active].path.clone()
+            if path.is_empty() {
+                let at = s.tabs[s.active].at(n - 1, 0)
+                s.tabs[s.active].place(at, false)
+                s.reveal()
+            } else { s.visit(path, n, 1) }
+        }
+        .SaveClose => if s.save() { let i = s.active; s.drop_tab(i) } else if !(s.ask is .None) { s.then = .Some(.CloseTab); cmds.focus(ask_id()) }
+        .DropClose => { let i = s.active; s.drop_tab(i) }
+        .SaveQuit => {
+            let ok = s.save_named()
+            if ok && s.dirty_count() == 0 { s.quit = true; return }
+            for i in 0..s.tabs.len() {
+                if s.tabs[i].dirty && s.tabs[i].path.is_empty() { s.active = i; s.show(.SaveAs); s.then = .Some(.Quit); cmds.focus(ask_id()); break }
+            }
+        }
+        .DropQuit => s.quit = true
+        .Cancel => {}
+    }
+}
+
+fn motion_of(key: ui.KeyIn, word: bool) -> Option<Motion> {
+    match key {
+        .Left => .Some(if word { .WordLeft } else { .Left })
+        .Right => .Some(if word { .WordRight } else { .Right })
+        .Up => .Some(.Up), .Down => .Some(.Down)
+        .PageUp => .Some(.PageUp), .PageDown => .Some(.PageDown)
+        .Home => .Some(if word { .Top } else { .Home })
+        .End => .Some(if word { .Bottom } else { .End })
+        _ => .None
+    }
+}
+
+/// Keys the text area handles itself; everything else goes on to the window's shortcuts.
+pub fn wants(key: ui.KeyIn, m: ui.Mods) -> bool {
+    if m.ctrl { return false }
+    match key {
+        .Tab => !m.cmd && !m.opt
+        .Space => !m.cmd
+        .Enter | .Backspace | .Delete | .Left | .Right | .Home | .End => true
+        .Up | .Down => !m.cmd && !(m.opt && m.shift)
+        .PageUp | .PageDown => !m.cmd
+        _ => false
+    }
+}
+
+fn State.key(mut s: State, key: ui.KeyIn, m: ui.Mods) {
+    let i = s.active
+    if i >= s.tabs.len() { return }
+    let jump = m.cmd || m.opt
+    if motion_of(key, jump) is .Some(go) {
+        let page = std.num.max(s.rows, 2) - 1
+        s.tabs[i].each({ mut b => b.go(go, m.shift, page) })
+    } else {
+        s.tabs[i].each({ mut b => match key {
+            .Enter => b.newline()
+            .Space => b.type_text(" ")
+            .Backspace => b.backspace(jump)
+            .Delete => b.delete(jump)
+            .Tab => {
+                let (lo, hi) = b.sel()
+                if m.shift { b.line_op(.Outdent) }
+                else if b.line_of(lo) != b.line_of(hi) { b.line_op(.Indent) }
+                else { let (_, col) = b.pos(lo); b.type_text(std.text.repeat(" ", TAB - col % TAB)) }
+            }
+            _ => {}
+        } })
+    }
+    s.reveal()
+}
+
+/// Gives the focus to the other pane.
+fn State.swap_panes(mut s: State) {
+    let .Some(k) = s.side else { return }
+    if k >= s.tabs.len() { return }
+    s.right = !s.right
+    if k == s.active { let t = s.tabs[k].top; s.tabs[k].top = s.side_top; s.side_top = t; return }
+    s.side = .Some(s.active)
+    s.side_top = s.tabs[s.active].top
+    s.active = k
+    s.picked = s.tabs[k].path.clone()
+}
+
+/// Keys while the suggestion list is open; true when the list took the key.
+fn State.comp_key(mut s: State, key: ui.KeyIn) -> bool {
+    if !s.comp.open { return false }
+    let n = s.comp.items.len()
+    match key {
+        .Down => { s.comp.pick = (s.comp.pick + 1) % n; true }
+        .Up => { s.comp.pick = (s.comp.pick + n - 1) % n; true }
+        .PageDown => { s.comp.pick = std.num.min(s.comp.pick + 9, n - 1); true }
+        .PageUp => { s.comp.pick = if s.comp.pick > 9 { s.comp.pick - 9 } else { 0 }; true }
+        .Enter | .Tab => { s.accept(); true }
+        _ => false
+    }
+}
+
+/// Moves through an open menu with the keyboard.
+fn State.menu_key(mut s: State, key: ui.KeyIn, host: u64, mut cmds: ui.Cmds<Msg>)
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let .Some(m) = s.menu else { return }
+    let list = menu_rows(m.which)
+    let n = list.len()
+    match key {
+        .Down | .Up => {
+            let i = m.at ?? (if key is .Down { n - 1 } else { 0 })
+            loop {
+                i = if key is .Down { (i + 1) % n } else { (i + n - 1) % n }
+                if list[i].cmd is .Some(_) { break }
+            }
+            s.menu = .Some(Menu { at: .Some(i), ..m })
+        }
+        .Left | .Right => if m.which < MENUS.len() {
+            s.menu = .Some(Menu { which: if key is .Right { (m.which + 1) % MENUS.len() } else { (m.which + MENUS.len() - 1) % MENUS.len() } })
+        }
+        .Enter => if m.at is .Some(i) { s.menu_pick(i, host, mut cmds) }
+        _ => {}
+    }
+}
+
+fn State.menu_pick(mut s: State, i: u64, host: u64, mut cmds: ui.Cmds<Msg>)
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let .Some(m) = s.menu else { return }
+    let list = menu_rows(m.which)
+    if i >= list.len() { return }
+    let .Some(c) = list[i].cmd else { return }
+    s.menu = .None
+    cmds.focus(s.home())
+    if c is .CopyPath && m.which == MENU_TREE {
+        if !s.picked.is_empty() && ui.engine.host_clipboard_write(host, s.picked) { s.note = "Pfad kopiert"; s.alarm = false }
+        return
+    }
+    s.run(c, host, mut cmds)
+}
+
+pub fn on(mut s: State, move msg: Msg, host: u64, mut cmds: ui.Cmds<Msg>)
+    needs { WinShell, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    if !(msg is .Text { .. } | .Key { .. } | .CompPick(_) | .Poll(_) | .Drop | .TermRead(_) | .TermTick) { s.comp.open = false; s.stops.clear() }
+    if !(msg is .Menu(_) | .Popup { .. } | .RowAt(_) | .RowPick(_) | .Key { .. } | .Poll(_) | .Drop | .TermRead(_) | .TermTick) { s.menu = .None }
+    if !(msg is .Poll(_) | .Drop | .Prefix | .TermRead(_) | .TermTick) { s.prefix = false }
+    if msg is .Press { .. } | .Across { .. } | .AddCursor { .. } | .Mini(_) | .Tab(_) | .Shut(_) | .Hit(_) | .Line(_) | .FindText(_) | .CompPick(_) { s.in_term = false }
+    let o = Opts { exact: s.exact, whole: s.whole }
+    match move msg {
+        .Cmd(c) => if s.ask is .Close | .Quit && !(c is .Quit) {} else {
+            s.ask = .None
+            s.run(c, host, mut cmds)
+            if c is .New | .Declaration | .NextError | .Find | .NextTab | .PrevTab | .Styles | .Snippets | .Reopen { s.in_term = false }
+            if s.ask is .None && !(c is .Find | .Quit) { cmds.focus(s.home()) }
+        }
+        .Menu(at) => { s.menu = match at { .Some(i) => .Some(Menu { which: i }), .None => .None }; cmds.focus(s.home()) }
+        .Popup { which, node, x, y } => {
+            if node is .Some(i) { if i < s.nodes.len() { s.picked = s.nodes[i].path.clone() } } else if which == MENU_TREE { s.picked = s.root.clone() }
+            if which == MENU_CODE { s.in_term = false }
+            s.menu = .Some(Menu { which, x, y })
+            cmds.focus(s.home())
+        }
+        .RowAt(i) => if s.menu is .Some(m) { s.menu = .Some(Menu { at: .Some(i), ..m }) }
+        .RowPick(i) => s.menu_pick(i, host, mut cmds)
+        .CompPick(i) => { s.comp.pick = i; s.accept(); cmds.focus(code_id()) }
+        .Exact => { s.exact = !s.exact; cmds.focus(find_id()) }
+        .Whole => { s.whole = !s.whole; cmds.focus(find_id()) }
+        .Hit(i) => if i < s.hits.len() {
+            let path = s.hits[i].path.clone()
+            let (l, c) = (s.hits[i].line, s.hits[i].col)
+            s.visit(path, l, c)
+            cmds.focus(code_id())
+        }
+        .Across { line, col } => { s.swap_panes(); s.press(line, col); cmds.focus(code_id()) }
+        .AcrossWheel(d) => if s.side is .Some(k) { if k < s.tabs.len() {
+            if k == s.active { s.side_top = std.num.clamp(s.side_top.to_i64() + d, 0, s.tabs[k].lines().to_i64() - 1).to_u64() } else { let n = s.rows; s.tabs[k].scroll(d, 0, n) }
+        } }
+        .AddCursor { line, col } => if s.active < s.tabs.len() { let i = s.active; let at = s.tabs[i].at(line, col); s.tabs[i].toggle_cursor(at) }
+        .Mini(line) => if s.active < s.tabs.len() {
+            let i = s.active
+            let half = s.rows / 2
+            s.tabs[i].top = std.num.min(if line > half { line - half } else { 0 }, s.tabs[i].lines() - 1)
+            cmds.focus(code_id())
+        }
+        .LookAt(l) => { s.look = l; s.recolor() }
+        .LookTake(l) => { if l is .Some(x) { s.look = x }; s.choosing = false; if !s.save_settings() { s.fail_note("Einstellungen ließen sich nicht speichern") }; s.recolor(); cmds.focus(s.home()) }
+        .LookAsk => s.ask_look = !s.ask_look
+        .Root => { s.root_open = !s.root_open; s.picked = s.root.clone() }
+        .Prefix => s.prefix = true
+        .TermIn(i) => { if !(i is .PointerMove { .. } | .PointerUp { .. } | .Scroll { .. }) { s.in_term = true }; s.term_in(move i, host); if s.term_ix() is .None || !s.in_term { cmds.focus(s.home()) } }
+        .TermRead(id) => { let was = s.in_term; let _ = s.term_read(id, host); if was && (!s.in_term || s.term_ix() is .None) { s.in_term = false; cmds.focus(code_id()) } }
+        .TermTick => s.term_tick(host)
+        .DockTab(at) => { s.panel = true; s.term_at = at; s.in_term = at is .Some(_); cmds.focus(s.home()) }
+        .TermClose(i) => { s.shut_term(i); cmds.focus(s.home()) }
+        .DockHide => { s.panel = false; s.in_term = false; cmds.focus(code_id()) }
+        .DockSize(h) => s.dock_h = std.num.clamp(h, 90.0, std.num.max(s.win_h - 220.0, 90.0))
+        .Key { key, mods, rows, cols } => {
+            if rows > 0 { s.rows = rows; s.cols = cols }
+            let plain = !mods.shift && !mods.cmd && !mods.opt
+            if s.menu is .Some(_) { s.menu_key(key, host, mut cmds) } else if s.comp_key(key) {} else if key is .Tab && plain && s.next_stop() { s.reveal() } else {
+                let was = s.comp.open
+                s.key(key, mods)
+                s.comp.open = false
+                if !(key is .Backspace | .Space | .Tab | .Left | .Right | .Delete | .Enter) { s.stops.clear() }
+                if was && key is .Backspace { s.offer(false) }
+            }
+        }
+        .Text { text, rows, cols } => if s.active < s.tabs.len() {
+            s.rows = rows
+            s.cols = cols
+            { let i = s.active; s.tabs[i].each({ mut b => b.type_text(text) }) }
+            s.reveal()
+            s.offer(false)
+        }
+        .Press { line, col, clicks, extend } => if s.active < s.tabs.len() {
+            let i = s.active
+            let l = std.num.min(line, s.tabs[i].lines() - 1)
+            s.tabs[i].more.clear()
+            let at = if line >= s.tabs[i].lines() { s.tabs[i].len() } else { s.tabs[i].at(l, col) }
+            match (clicks - 1) % 3 {
+                0 => s.tabs[i].place(at, extend)
+                1 => s.tabs[i].select_word(at)
+                _ => s.tabs[i].select_lines(l)
+            }
+            s.drag = clicks == 1
+        }
+        .Drag { line, col, rows, cols } => if s.drag && s.active < s.tabs.len() {
+            s.rows = rows
+            s.cols = cols
+            let at = s.tabs[s.active].at(line, col)
+            s.tabs[s.active].place(at, true)
+            s.reveal()
+        }
+        .Drop => s.drag = false
+        .Wheel { down, right, rows } => if s.active < s.tabs.len() { s.tabs[s.active].scroll(down, right, rows) }
+        .Node(i) => if i < s.nodes.len() {
+            s.picked = s.nodes[i].path.clone()
+            if !s.nodes[i].dir { let p = s.nodes[i].path.clone(); let _ = s.open_file(p); s.in_term = false; cmds.focus(code_id()) }
+            else if s.nodes[i].open { s.collapse(i) } else { s.expand(i) }
+        }
+        .Tab(i) => if i < s.tabs.len() { s.active = i; s.picked = s.tabs[i].path.clone(); cmds.focus(code_id()) }
+        .Shut(i) => if i < s.tabs.len() { s.active = i; s.run(.CloseTab, host, mut cmds) }
+        .Query(q) => { s.query = move q; s.pick = 0; s.refill() }
+        .Move(d) => if !s.items.is_empty() {
+            let n = s.items.len().to_i64()
+            s.pick = ((s.pick.to_i64() + d + n) % n).to_u64()
+        }
+        .Pick(at) => { if at is .Some(i) { s.pick = i }; s.act(host, mut cmds) }
+        .Dismiss => { s.ask = .None; if !s.in_term && s.active < s.tabs.len() { let i = s.active; s.tabs[i].more.clear() }; cmds.focus(s.home()) }
+        .FindText(q) => {
+            s.find = move q
+            if s.active < s.tabs.len() && !s.find.is_empty() { let _ = s.tabs[s.active].find(s.find, true, true, o); s.reveal() }
+        }
+        .WithText(q) => s.with = move q
+        .FindGo(fwd) => if s.active < s.tabs.len() && !s.find.is_empty() {
+            s.note = if s.tabs[s.active].find(s.find, fwd, false, o) { "" } else { "Kein Treffer für ${s.find}" }
+            s.reveal()
+        }
+        .ReplaceOne => if s.active < s.tabs.len() && !s.find.is_empty() {
+            let i = s.active
+            let (lo, hi) = s.tabs[i].sel()
+            // Only replace what is really a selected match; otherwise go to the next one first.
+            let at_match = hi - lo == s.find.len() && find_as(s.tabs[i].sel_text(), s.find, 0, o) is .Some(_)
+            if at_match { let _ = s.tabs[i].replace(lo, hi, s.with, .Block) }
+            let _ = s.tabs[i].find(s.find, true, true, o)
+            s.reveal()
+        }
+        .ReplaceAll => if s.active < s.tabs.len() && !s.find.is_empty() {
+            let n = s.tabs[s.active].replace_all(s.find, s.with, o)
+            s.note = "$n ersetzt"
+            s.reveal()
+        }
+        .FindClose => { s.finding = false; cmds.focus(code_id()) }
+        .Line(i) => if i < s.out.len() {
+            if parse_arrow(s.out[i]) is .Some(hit) {
+                let (path, l, c) = hit
+                let full = join_path(s.root, path)
+                s.visit(full, l, c)
+                cmds.focus(code_id())
+            }
+        }
+        .Poll(n) => s.poll(n, mut cmds)
+        .Start => cmds.focus(code_id())
+        .Close => { s.run(.Quit, host, mut cmds) }
+    }
+    if s.active < s.tabs.len() {
+        let to = s.tabs[s.active].top + 700
+        s.tabs[s.active].highlight(to)
+    }
+    if s.side is .Some(k) { if k < s.tabs.len() { let to = s.tabs[k].top + s.side_top + 200; s.tabs[k].highlight(to) } }
+    s.look_around()
+}
+
+/// Every Blood file under `dir`.
+pub fn sources(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [dir.clone()]
+    let at: u64 = 0
+    while at < todo.len() && at < 5_000 && out.len() < 5_000 {
+        let d = todo[at].clone()
+        at += 1
+        let got = try { std.sys.Fs.list(d)? } catch { std.sys.IoError { .. } => [] }
+        for e in got {
+            if skipped(e.name) { continue }
+            let path = join_path(d, e.name)
+            match e.kind { .Dir => todo.push(move path), .File => if e.name.ends_with(".blood") { out.push(move path) }, _ => {} }
+        }
+    }
+    out
+}
+
+pub fn read_small(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    try { Option.Some(text_of(path, 3_000_000)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+}
+
+/// Largest file the editor opens, in bytes.
+pub const FILE_MAX: u64 = 50_000_000
+
+/// Text of the regular file `path`; devices, pipes and anything longer than `max` bytes are refused before reading.
+pub fn text_of(path: str, max: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.text.from_utf8_slice(std.sys.Fs.read_regular_bounded(path, max)?.view_of())?
+}
+
+/// Size of the file `path`, 0 when it cannot be asked.
+fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// The last `most` bytes of `path`.
+fn newest_of(path: str, most: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return out }
+    let _ = try { let n = std.sys.Fs.size(fd)?; std.sys.Fs.read_at(fd, if n > most { n - most } else { 0 }, most, mut out)? } catch { std.sys.IoError { .. } => 0 }
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    out
+}
+
+fn State.press(mut s: State, line: u64, col: u64) {
+    if s.active >= s.tabs.len() { return }
+    let i = s.active
+    s.tabs[i].more.clear()
+    let at = s.tabs[i].at(line, col)
+    s.tabs[i].place(at, false)
+}

@@ -1,0 +1,126 @@
+/// `ichr [FOLDER | FILE]`: opens the window and runs until it closes.
+namespace ichr
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc, pty.PtySys, WinShell } {
+        if std.sys.Env.arg(0) is .Some(a) && a == "--index" { return make_index() }
+        if std.sys.Env.arg(0) is .Some(a) && a == "zeige" {
+            let words: Vec<str> = []
+            let i: u64 = 1
+            while std.sys.Env.arg(i) is .Some(w) { words.push(w); i += 1 }
+            return send_request(words)
+        }
+        if std.sys.Env.arg(0) is .Some(a) && a == "--job" {
+            let words: Vec<str> = []
+            let i: u64 = 1
+            while std.sys.Env.arg(i) is .Some(w) { words.push(w); i += 1 }
+            return run_job(words)
+        }
+        let s = State { root: "", known: Known {}, comp: Comp {}, cell: ui.terminal.CellMetrics.default_mono(), seen_files: Map.new() }
+        begin(mut s)
+        let dir = self_dir()
+        if read_small("$dir/data/std.txt") is .Some(t) { s.known.std = read_index(t) }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        faces(mut r)
+        let bold = if on_windows() { windows_mono() } else { bold_mono() }
+        if !bold.is_empty() { r.font(FACE_BOLD, bold, if on_windows() { 3u8 } else { 0u8 }); s.bold = FACE_BOLD }
+        let opened = false
+        let host: u64 = 0
+        while r.next(
+            mut s,
+            { s, mut sh =>
+                let b = if s.active < s.tabs.len() { "${s.tabs[s.active].name} · ${base_name(s.root)}" } else { base_name(s.root) }
+                sh.window(WIN, "$b · Ichr", 1180.0, 760.0)
+                sh.on_close(.Close)
+                for t in s.terms { if !t.live.is_empty() { if t.live[0].wait_handle().as_raw_fd() is .Some(fd) { sh.fd(fd, .TermRead(t.id)) } } }
+                if s.term_ix() is .Some(i) { if s.terms[i].pane.next_tick_deadline_ns(s.now) is .Some(at) { sh.at("term", at, .TermTick) } }
+            },
+            { _id, s, mut v => draw(s, mut v) },
+            { mut s, move m, mut c => on(mut s, move m, host, mut c) },
+        ) {
+            if s.quit { break }
+            host = r.window_handle(WIN)
+            if !opened {
+                if host == 0 { std.sys.Stdio.eprintln("Kein Fenster möglich: Grafiktreiber und wgpu-native prüfen."); return 2u8 }
+                opened = true
+                let _ = r.send(mut s, WIN, .Start, { mut s, move m, mut c => on(mut s, move m, host, mut c) })
+            }
+            if r.window(WIN) is .Some(info) {
+                let cw: f32 = 0.0
+                let size = s.size - 1.0
+                let _ = r.with_window(WIN, { mut sh => cw = sh.measure_text("MMMMMMMMMM", size, ui.FACE_MONO, "") / 10.0 })
+                if cw < 2.0 { cw = size * 0.6 }
+                let ch = (size * 1.35).round()
+                let cell = ui.terminal.CellMetrics { cell_w: cw, cell_h: ch, ascent: size, descent: size * 0.25, pad_x: 8.0, pad_y: 6.0, scale_factor: info.scale }
+                if s.between(info.w, info.h, cell, host) { r.invalidate(WIN) }
+                r.set_idle_wait_ms(s.rest_ms())
+            }
+        }
+        if !s.save_settings() { std.sys.Stdio.eprintln("Einstellungen ließen sich nicht speichern") }
+        s.shut_terms()
+        s.shutdown()
+        0u8
+    }
+}
+
+/// Loads Rajdhani from `fonts/` beside the program, or an installed copy by name.
+fn faces(mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
+    let dir = self_dir()
+    for f in [(FACE_TEXT, "Medium", 1u8), (FACE_HEAD, "SemiBold", 2u8)] {
+        let file = "$dir/fonts/Rajdhani-${f.1}.ttf"
+        r.font(f.0, if there(file) { file } else { "Rajdhani" }, f.2)
+    }
+    r.font(FACE_ICON, "$dir/fonts/octicons.ttf", 0u8)
+}
+
+/// File with the bold cut of the system's monospace font, "" when it has none.
+fn bold_mono() -> str needs { std.sys.Process } {
+    let got: Vec<str> = []
+    for n in 0..2 {
+        let ask = if n == 0 { "monospace" } else { "monospace:bold" }
+        let cmd = std.sys.command("fc-match")
+        for a in ["-f", "%{family[0]}|%{file}", ask] { let w = a.clone(); std.sys.arg(mut cmd, w) }
+        let said: Option<str> = try { Option.Some(std.text.from_utf8_lossy(std.sys.Process.run(cmd)?.stdout)) } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => Option.None }
+        got.push(said ?? "")
+    }
+    let (a, b) = (got[0].split("|"), got[1].split("|"))
+    // A bold cut from another family would not keep to the columns.
+    if a.len() == 2 && b.len() == 2 && a[0] == b[0] && a[1] != b[1] && !b[1].ends_with(".ttc") { b[1].clone() } else { "" }
+}
+
+/// Opens what the command line names; without an argument, the current folder.
+fn begin(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cwd = work_folder()
+    let (last, files) = s.load_settings()
+    // Without an argument the last session comes back.
+    if std.sys.Env.arg(0) is .None && !last.is_empty() && is_folder(last) {
+        s.open_root(last)
+        for f in files { if there(f) { let _ = s.open_file(f) } }
+        s.note = ""
+        s.alarm = false
+        s.look_around()
+        return
+    }
+    let arg = std.sys.Env.arg(0) ?? cwd.clone()
+    let path = std.path.normalize(join_path(cwd, arg))
+    if is_folder(path) { s.open_root(path) } else {
+        s.open_root(parent_of(path) catch { std.NotFound { .. } => cwd.clone() })
+        if there(path) { let _ = s.open_file(path) } else { s.tabs.push(Buffer.new(path, "")) }
+        s.tabs[0].highlight(700)
+    }
+    s.look_around()
+}
+
+/// `--index FOLDER FILE` writes the public declarations of FOLDER to FILE; `data/std.txt` comes from it.
+fn make_index() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let from = std.sys.Env.arg(1) ?? ""
+    let to = std.sys.Env.arg(2) ?? ""
+    let all: Vec<Sym> = []
+    for f in sources(from) {
+        if f.ends_with("_tests.blood") { continue }
+        if read_small(f) is .Some(t) { index_source(t, "", true, mut all) }
+    }
+    try { std.sys.Fs.write_atomic(to, write_index(all))? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot write $to"); return 1u8 } }
+    0u8
+}

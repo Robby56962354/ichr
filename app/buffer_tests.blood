@@ -1,0 +1,197 @@
+namespace ichr
+
+@overflow(wrap)
+fn roll(mut r: u64, n: u64) -> u64 {
+    r = r * 6364136223846793005 + 1442695040888963407
+    (r >> 33) % n
+}
+
+fn buf(text: str) -> Buffer { Buffer.new("/p/a.blood", text.clone()) }
+
+test "typing groups into one undo step per word" {
+    let b = buf("")
+    for t in ["a", "b", " ", "c"] { b.type_text(t) }
+    assert b.doc.text() == "ab c" && b.dirty
+    assert b.undo() && b.doc.text() == "ab"
+    assert b.undo() && b.doc.text() == "" && !b.dirty
+    assert !b.undo()
+    assert b.redo() && b.redo() && b.doc.text() == "ab c"
+}
+
+test "brackets close, step over and wrap" {
+    let b = buf("")
+    b.type_text("(")
+    assert b.doc.text() == "()" && b.caret == 1
+    b.type_text(")")
+    assert b.doc.text() == "()" && b.caret == 2
+    b.go(.Left, false, 1)
+    b.backspace(false)
+    assert b.doc.text() == ""
+    b.type_text("x")
+    b.anchor = 0
+    b.type_text("[")
+    assert b.doc.text() == "[x]" && b.sel_text() == "x"
+}
+
+test "newline keeps and opens indentation" {
+    let b = buf("    fn a() {}")
+    b.place(12, false)
+    b.newline()
+    assert b.doc.text() == "    fn a() {\n        \n    }"
+    assert b.pos(b.caret) == (1, 8)
+    b.backspace(false)
+    assert b.pos(b.caret) == (1, 4)
+}
+
+test "CRLF files keep their line breaks" {
+    let b = buf("a\r\nb")
+    assert b.lines() == 2 && b.line(0) == "a"
+    b.place(1, false)
+    b.newline()
+    assert b.doc.text() == "a\r\n\r\nb"
+}
+
+test "columns count characters and tab stops" {
+    let b = buf("\tä€x")
+    assert col_in(b.line(0), 1) == 4
+    assert b.pos(b.len()) == (0, 7)
+    assert b.at(0, 5) == 3
+    b.place(0, false)
+    b.go(.Right, false, 1)
+    b.go(.Right, false, 1)
+    assert b.caret == 3
+}
+
+test "vertical moves remember the column" {
+    let b = buf("long line\nx\nlong line")
+    b.place(6, false)
+    b.go(.Down, false, 1)
+    assert b.pos(b.caret) == (1, 1)
+    b.go(.Down, false, 1)
+    assert b.pos(b.caret) == (2, 6)
+}
+
+test "comment, indent and outdent toggle whole lines" {
+    let b = buf("  a\n\n    b\n")
+    b.anchor = 0
+    b.caret = 9
+    b.line_op(.Comment)
+    assert b.doc.text() == "  // a\n\n  //   b\n"
+    b.line_op(.Comment)
+    assert b.doc.text() == "  a\n\n    b\n"
+    b.line_op(.Indent)
+    assert b.doc.text() == "      a\n\n        b\n"
+    b.line_op(.Outdent)
+    assert b.doc.text() == "  a\n\n    b\n"
+}
+
+test "duplicate and delete lines" {
+    let b = buf("a\nb")
+    b.place(3, false)
+    b.duplicate()
+    assert b.doc.text() == "a\nb\nb" && b.caret == 5
+    b.delete_lines()
+    assert b.doc.text() == "a\nb"
+    b.place(0, false)
+    b.delete_lines()
+    assert b.doc.text() == "b"
+}
+
+test "find wraps both ways and ignores case" {
+    let b = buf("Foo bar foo")
+    assert b.find("foo", true, true, Opts {}) && b.sel() == (0, 3)
+    assert b.find("foo", true, false, Opts {}) && b.sel() == (8, 11)
+    assert b.find("foo", true, false, Opts {}) && b.sel() == (0, 3)
+    assert b.find("foo", false, false, Opts {}) && b.sel() == (8, 11)
+    assert b.find("foo", false, false, Opts {}) && b.sel() == (0, 3)
+    assert !b.find("nope", true, false, Opts {})
+    assert b.find("Foo", true, false, Opts { exact: true }) && b.sel() == (0, 3)
+    assert b.replace_all("foo", "x", Opts {}) == 2 && b.doc.text() == "x bar x"
+    assert b.undo() && b.doc.text() == "Foo bar foo"
+}
+
+test "highlighting carries across lines and restarts after edits" {
+    let b = buf("let a = 1\n// note\nfn f() {}\n")
+    b.highlight(9)
+    assert b.lex.len() == b.lines()
+    b.place(0, false)
+    b.newline()
+    assert b.lex.len() == 1
+    b.highlight(9)
+    let spans: Vec<syntax.Span> = []
+    let lx = b.lex[2]
+    syntax.lex_line(mut lx, b.line(2), mut spans)
+    assert spans[0].tone is .Comment
+}
+
+test "random edits undo back to the start" (seed: u64) {
+    let r = seed + 1
+    let first = "fn main() {\n    let x = 1\n}\n"
+    let b = buf(first)
+    for _ in 0..30u64 {
+        b.place(roll(mut r, b.len() + 1), false)
+        if roll(mut r, 3) == 0 { b.anchor = ui.doc.boundary(b.doc.text(), roll(mut r, b.len() + 1), .Before) }
+        match roll(mut r, 9) {
+            0 => b.newline(), 1 => b.backspace(false), 2 => b.delete(true), 3 => b.line_op(.Comment)
+            4 => b.duplicate(), 5 => b.delete_lines(), 6 => b.type_text("{"), 7 => b.line_op(.Outdent)
+            _ => b.type_text("ä")
+        }
+        let again = Buffer.new("", b.doc.to_str())
+        assert again.starts == b.starts
+    }
+    while b.undo() {}
+    assert b.doc.text() == first && !b.dirty
+}
+
+test "lines move, join and change case" {
+    let b = buf("a\nb\n  c")
+    b.shift_lines(true)
+    assert b.doc.text() == "b\na\n  c" && b.caret == 2
+    b.shift_lines(false)
+    assert b.doc.text() == "a\nb\n  c" && b.caret == 0
+    b.join()
+    assert b.doc.text() == "a b\n  c" && b.caret == 1
+    b.go(.Bottom, false, 1)
+    b.recase(true)
+    assert b.doc.text() == "a b\n  C"
+}
+
+test "brackets find their partner and search minds case and words" {
+    let b = buf("f(a[1], {x})")
+    b.place(2, false)
+    assert b.brackets() == Option.Some((1, 11))
+    assert find_as("Foo foobar foo", "foo", 0, Opts { exact: true }) == Option.Some(4)
+    assert find_as("Foo foobar foo", "foo", 1, Opts { whole: true }) == Option.Some(11)
+}
+
+test "several cursors type, delete and undo together" {
+    let b = buf("foo bar foo\nfoo")
+    b.select_next()
+    b.select_next()
+    b.select_next()
+    assert b.sels().len() == 3
+    b.select_next()
+    assert b.sels().len() == 3
+    b.each({ mut b => b.type_text("x") })
+    b.each({ mut b => b.type_text("y") })
+    assert b.doc.text() == "xy bar xy\nxy"
+    b.each({ mut b => b.backspace(false) })
+    assert b.doc.text() == "x bar x\nx"
+    while b.undo() {}
+    assert b.doc.text() == "foo bar foo\nfoo" && b.more.is_empty()
+    b.place(0, false)
+    b.cursor_line(true)
+    b.each({ mut b => b.type_text("a") })
+    assert b.doc.text() == "afoo bar foo\nafoo"
+    b.toggle_cursor(0)
+    assert b.sels().len() == 3
+    b.toggle_cursor(0)
+    assert b.sels().len() == 2
+}
+
+test "lines are marked against the commit" {
+    let m = marks_of("a\nb\nc\nd".lines(), "a\nB\nc\nnew\nd".lines())
+    assert m == [Mark.Same, Mark.Changed, Mark.Same, Mark.Added, Mark.Same]
+    assert marks_of("a\nb\nc".lines(), "a\nc".lines()) == [Mark.Same, Mark.Cut]
+    assert marks_of("".lines(), "a".lines()) == [Mark.Added]
+}

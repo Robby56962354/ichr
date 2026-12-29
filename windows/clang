@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Stands in for clang when Blood builds for Windows: takes headers and libraries from mingw-w64 instead of the Microsoft SDK."""
+import os
+import sys
+
+args = sys.argv[1:]
+deps = os.environ["ICHR_DEPS"]
+mingw = "/usr/x86_64-w64-mingw32"
+target = "--target=x86_64-w64-windows-gnu"
+
+if any(a.endswith((".c", ".i")) for a in args):
+    out = []
+    for a in args:
+        if a == "--target=x86_64-pc-windows-msvc":
+            # 475: lets the DirectX headers accept the ones of mingw-w64.
+            out += [target, "-D_UCRT", "-D__REQUIRED_RPCNDR_H_VERSION__=475", "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00",
+                    "-DNTDDI_VERSION=0x0A00000C", "-isystem", deps + "/directx/include/directx", "-isystem", mingw + "/include"]
+        elif not a.startswith("-fms-runtime-lib") and a != "-mno-incremental-linker-compatible":
+            out.append(a)
+    args = out
+
+if "-fuse-ld=lld" in args:
+    microsoft = {"-llegacy_stdio_definitions", "-lmsvcrt", "-lucrt", "-lvcruntime"}
+    # dwmapi goes first, because dcomp offers DwmFlush as well.
+    libs = ["-ldwmapi"] + [a for a in args if a.startswith("-l") and a not in microsoft]
+    args = ([target, "-fuse-ld=lld", "-nostdlib", "-o", args[args.index("-o") + 1], mingw + "/lib/crt2.o"]
+            + [a for a in args if a.startswith("@")]
+            + [deps + "/shim.o", deps + "/ichr.res", "-L" + mingw + "/lib"] + libs
+            + ["-lmingw32", "-lmingwex", "-lucrt", "-lkernel32", "-ladvapi32", "-lshell32", "-Wl,--stack,8388608", "-Wl,--gc-sections",
+               "-Wl,-s", "-Wl,--no-insert-timestamp", "-Wl,--subsystem," + os.environ["ICHR_SUBSYSTEM"]])
+
+os.execvp(os.environ["ICHR_CLANG"], [os.environ["ICHR_CLANG"]] + args)

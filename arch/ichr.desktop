@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ichr
+Comment=Kleiner Editor für Blood
+Exec=ichr %f
+Icon=ichr
+Categories=Development;TextEditor;
+MimeType=text/plain;inode/directory;

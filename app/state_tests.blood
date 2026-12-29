@@ -1,0 +1,74 @@
+namespace ichr
+
+test "compiler arrows become diagnostics" {
+    let lines = ["error: bad thing", "   --> app/a.blood:12:7", "    |", "ok"]
+    let owned: Vec<str> = []
+    for l in lines { owned.push(l.clone()) }
+    let d = parse_diags(owned, "/p")
+    assert d.len() == 1 && d[0].path == "/p/app/a.blood" && d[0].line == 12 && d[0].col == 7
+    assert d[0].text == "error: bad thing"
+    assert parse_arrow("--> nope") is .None
+}
+
+test "palette ranks word starts and runs first" {
+    let names: Vec<str> = ["app/theme.blood", "app/main.blood", "readme"]
+    assert rank(names, "main", 9)[0] == 1
+    assert rank(names, "zzz", 9).is_empty()
+    assert rank(names, "", 2).len() == 2
+}
+
+test "own colours and snippets are read" {
+    let p = read_paints("[schwarz]\naccent = #00ff88\nbg = red\n[alle]\nfg = #FFFFFF")
+    assert p.len() == 2 && p[0].look == "schwarz" && p[0].name == "accent" && p[0].color == 0x00ff88u32
+    assert p[1].look == "" && p[1].color == 0xffffffu32
+    let o = read_own("# Kopf\n## log: Ausgabe\nwrite(¦)\n\n## x\na\nb")
+    assert o.len() == 2 && o[0].word == "log" && o[0].label == "Ausgabe" && o[0].body == "write(¦)"
+    assert o[1].body == "a\nb"
+}
+
+test "agents and their commands are read" {
+    let a = read_agents("# Kopf\nMein Agent = werk --art=kurz\nleer =\nohne\n")
+    assert a.len() == 1 && a[0].0 == "Mein Agent" && a[0].1 == "werk --art=kurz"
+    let w = split_words("\"C:/Mein Ordner/werk\"  --note \"{hinweis}\" \"\" --x=\"a b\"")
+    assert w.len() == 5 && w[0] == "C:/Mein Ordner/werk" && w[1] == "--note" && w[2] == "{hinweis}" && w[3] == "" && w[4] == "--x=a b"
+    assert split_words("  ").is_empty()
+}
+
+test "a place names a file and its lines" {
+    assert place_of("a.blood") == ("a.blood", 0, 0)
+    assert place_of("a.blood:12") == ("a.blood", 12, 12)
+    assert place_of("a.blood:12-20") == ("a.blood", 12, 20)
+    assert place_of("a.blood:12:3") == ("a.blood", 12, 12)
+    assert place_of("a:b.blood") == ("a:b.blood", 0, 0)
+}
+
+test "one typed character is told from pasted text" {
+    assert scalar_of("a") == .Some(97u32) && scalar_of("ö") == .Some(246u32) && scalar_of("€") == .Some(0x20acu32)
+    assert scalar_of("ab") is .None && scalar_of("") is .None
+}
+
+test "text from the disk replaces only what differs and can be undone" {
+    let b = Buffer.new("/x/a.blood", "eins\nzwei\ndrei\n")
+    b.place(12, false)
+    assert b.reload("eins\nzwo\nneu\ndrei\n") == 2
+    assert b.doc.to_str() == "eins\nzwo\nneu\ndrei\n" && !b.dirty
+    assert b.undo() && b.doc.to_str() == "eins\nzwei\ndrei\n"
+    assert b.reload("größe\n") == 1 && b.doc.to_str() == "größe\n"
+    assert b.reload("grüße\n") == 1 && b.doc.to_str() == "grüße\n"
+    assert b.reload("") == 1 && b.doc.to_str() == ""
+}
+
+test "drive letters are told from other paths" {
+    assert has_drive("C:/x") && has_drive("d:") && !has_drive("/C:/x") && !has_drive("ab") && !has_drive("")
+    assert join_path("/a", "b/c") == "/a/b/c"
+}
+
+test "reading stops at the limit and refuses what is no file" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Fs.resolve(".")?
+        assert (try { text_of(dir, 100)?; false } catch { std.sys.IoError { .. } | std.Malformed { .. } => true })
+        assert (try { text_of("$dir/README.md", 10)?; false } catch { std.sys.IoError { .. } | std.Malformed { .. } => true })
+        assert text_of("$dir/BAUEN.md", 100_000)?.starts_with("# Ichr")
+        assert is_folder(dir) && !is_folder("$dir/README.md")
+    }
+}
