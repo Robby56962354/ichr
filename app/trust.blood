@@ -1,0 +1,120 @@
+/// Which folders the person trusts. A project can name programs that Git or `blood check` start,
+/// so Ichr starts neither by itself before the person has said yes.
+namespace ichr
+
+/// The answers to "Vertraust du diesem Ordner?".
+@derive(Copy, Eq) pub enum Trust { Always, Once, Never }
+
+const TRUST_NAME: str = "vertraut"
+const TRUST_HEAD: str = "# Ordner, denen du vertraust, ein vollständiger Pfad je Zeile.\n# Zeile löschen und speichern nimmt das Vertrauen zurück.\n# Es gilt nur für genau diesen Projektordner, nicht für Ordner darüber.\n"
+
+/// The folders in the list. Lines are taken as they are: a path may start or end with a space.
+pub fn read_trust(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.replace(text, "\r\n", "\n").split("\n") { if !l.is_empty() && !l.starts_with("#") { out.push(l.clone()) } }
+    out
+}
+
+/// The list with `key` in it, or without; comments and other lines stay as they are.
+pub fn change_trust(text: str, key: str, yes: bool) -> str {
+    let out = ""
+    let same = false
+    for l in std.text.replace(text, "\r\n", "\n").split("\n") {
+        if l.is_empty() { continue }
+        if l == key { if !yes { continue }; same = true }
+        out.push("$l\n")
+    }
+    if yes && !same { out.push("$key\n") }
+    out
+}
+
+/// The folder that has to be trusted before a program may look at `dir`: the one with the `.git` that applies there,
+/// or `dir` itself outside of Git. Links are followed, so the same folder always has the same name; "" when that fails.
+pub fn trust_key(dir: str) -> str needs { std.sys.Fs } {
+    let here = try { slash(std.sys.Fs.resolve(dir)?) } catch { std.sys.IoError { .. } => return "" }
+    // A line of the list cannot hold such a path.
+    if here.is_empty() || here.contains("\n") || here.contains("\r") { return "" }
+    let at = here.clone()
+    loop {
+        // When in doubt there is a `.git`, so that nothing above it is taken for the answer.
+        if std.sys.Fs.exists(join_path(at, ".git")) catch { std.sys.IoError { .. } => true } { return at }
+        let up = parent_of(at) catch { std.NotFound { .. } => return here }
+        if up == at { return here }
+        at = up
+    }
+}
+
+/// Whether Git takes the `.git` of `key` for a repository. If not, it would go on to the folders above, which nobody was asked about.
+fn git_stops_at(key: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let git = join_path(key, ".git")
+    // A file names the real place, and Git gives up when that is wrong.
+    if !is_folder(git) { return there(git) }
+    let .Some(head) = read_small("$git/HEAD") else { return false }
+    let id = std.text.trim(head)
+    let hex = id.len() == 40 || id.len() == 64
+    for i in 0..id.len() { let c = fold(id.byte(i)); if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { hex = false } }
+    (hex || head.starts_with("ref: refs/")) && is_folder("$git/objects") && is_folder("$git/refs")
+}
+
+/// Whether programs may start by themselves in the project `key`. The list is read each time, so taking a line out works at once.
+pub fn State.trusts(s: State, key: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if key.is_empty() || s.trust_not.contains(key) { return false }
+    s.trust_now.contains(key) || trust_list().contains(key)
+}
+
+fn trust_list() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = conf_dir()
+    if dir.is_empty() { return [] }
+    if read_small("$dir/$TRUST_NAME") is .Some(t) { read_trust(t) } else { [] }
+}
+
+/// Asks about the open folder when something in it would start programs and nothing is decided yet.
+fn State.ask_trust(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    s.asked = ""
+    let whole = there(join_path(s.root, "package.blood")) || there(join_path(s.root, "workspace.blood"))
+    if s.branch.is_empty() && !whole { return }
+    let key = trust_key(s.root)
+    if !s.trust_not.contains(key) && !s.trusts(key) { s.asked = key }
+}
+
+/// Carries out the answer for the folder that was asked about.
+pub fn State.decide(mut s: State, how: Trust) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let key = s.asked.clone()
+    s.asked = ""
+    if key.is_empty() { return }
+    s.trust_now.retain({ k => k != key })
+    s.trust_not.retain({ k => k != key })
+    s.note = ""
+    s.alarm = false
+    match how {
+        .Always => if !keep_trust(key, true) { s.trust_now.push(key.clone()); s.fail_note("Das Vertrauen ließ sich nicht merken und gilt nur dieses Mal") }
+        .Once => s.trust_now.push(key.clone())
+        .Never => {
+            s.trust_not.push(key.clone())
+            if trust_list().contains(key) && !keep_trust(key, false) { s.fail_note("Der Ordner ließ sich nicht aus der Liste nehmen") }
+        }
+    }
+    s.git_again()
+}
+
+/// The question was closed without an answer: a trusted folder stays trusted, any other counts as refused.
+pub fn State.leave_trust(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.trusts(s.asked) { s.asked = "" } else { s.decide(.Never) }
+}
+
+/// Reads anew what comes from Git, after the trust has changed.
+pub fn State.git_again(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    s.git_files()
+    for i in 0..s.tabs.len() { s.git_base(i) }
+}
+
+/// Puts `key` on the list or takes it off; false when that fails.
+fn keep_trust(key: str, yes: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = conf_dir()
+    if dir.is_empty() { return false }
+    let path = "$dir/$TRUST_NAME"
+    // A list that is there but cannot be read must not be replaced.
+    let old = if there(path) { read_small(path) } else { Option.Some(TRUST_HEAD.clone()) }
+    let .Some(t) = move old else { return false }
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic(path, change_trust(t, key, yes))?; true } catch { std.sys.IoError { .. } => false }
+}

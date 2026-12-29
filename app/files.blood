@@ -52,7 +52,7 @@ pub fn State.home_dir(s: State) -> str needs { std.sys.Fs, std.sys.Process } {
 
 fn State.fail_note(mut s: State, text: str) { s.note = text.clone(); s.alarm = true }
 
-pub fn State.create(mut s: State, path: str, dir: bool) needs { std.sys.Fs, std.sys.Process } {
+pub fn State.create(mut s: State, path: str, dir: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if there(path) { s.fail_note("${s.shown(path)} gibt es schon"); return }
     let ok = try {
         if dir { std.sys.Fs.make_dir_all(path)? } else {
@@ -68,7 +68,7 @@ pub fn State.create(mut s: State, path: str, dir: bool) needs { std.sys.Fs, std.
     if !dir { let _ = s.open_file(path) }
 }
 
-pub fn State.move_to(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+pub fn State.move_to(mut s: State, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let from = s.picked.clone()
     if from == path { return }
     if there(path) { s.fail_note("${s.shown(path)} gibt es schon"); return }
@@ -94,7 +94,7 @@ pub fn State.move_to(mut s: State, path: str) needs { std.sys.Fs, std.sys.Proces
     s.learn()
 }
 
-pub fn State.copy_to(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+pub fn State.copy_to(mut s: State, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if there(path) { s.fail_note("${s.shown(path)} gibt es schon"); return }
     let from = s.picked.clone()
     let ok = try { let _ = std.sys.Fs.copy_file(from, path)?; true } catch { std.sys.IoError { .. } => false }
@@ -156,7 +156,7 @@ pub fn State.trash(mut s: State) needs { WinShell, std.sys.Fs, std.sys.Env, std.
 }
 
 /// Clears up after `from` went to the trash.
-fn State.binned(mut s: State, from: str, name: str) needs { std.sys.Fs, std.sys.Process } {
+fn State.binned(mut s: State, from: str, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let i = s.tabs.len()
     while i > 0 {
         i -= 1
@@ -200,7 +200,7 @@ pub fn State.search(mut s: State, q: str) needs { std.sys.Fs, std.sys.Process } 
 }
 
 /// Goes to where the name at the caret is declared.
-pub fn State.declaration(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+pub fn State.declaration(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if s.active >= s.tabs.len() { return }
     s.look_around()
     let (path, line, note) = {

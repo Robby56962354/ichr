@@ -1059,12 +1059,13 @@ fn palette(s: State, p: Palette, w: f32, mut v: ui.View<Msg>) {
         .Close => "Diese Datei hat ungespeicherte Änderungen", .Quit => "Es gibt ungespeicherte Änderungen", .None => ""
         .Agents => "Befehl des externen Agenten", .Clash => "Ein anderes Programm hat diese Datei inzwischen geändert"
         .Recover => "Ungespeicherter Text gefunden${s.found_at}"
+        .Trust => "Vertraust du diesem Ordner? ${s.asked}"
     }
-    let hint = if s.ask is .Close | .Clash | .Quit | .Trash | .About | .Recover { "Auswahl mit Pfeiltasten und Eingabe" } else { title }
+    let hint = if s.ask is .Close | .Clash | .Quit | .Trash | .About | .Recover | .Trust { "Auswahl mit Pfeiltasten und Eingabe" } else { title }
     v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Dismiss) }
     v.col("ask", ui.Box { h: .Hug, align: .Center, pad: ui.Insets { top: MENU_H } }) { mut v =>
         v.col("box", ui.Box { w: .Fixed(std.num.min(540.0, w - 40.0)), gap: 8.0, pad: ui.Insets.all(10.0), style: boxed }) { mut v =>
-            if s.ask is .Close | .Clash | .Quit | .Trash | .About | .Recover { v.text("title", title, bright) }
+            if s.ask is .Close | .Clash | .Quit | .Trash | .About | .Recover | .Trust { v.text("title", title, bright) }
             v.field("query", hint, s.query, ui.FieldSpec { h: .Fixed(32.0), style: st }) { move q => .Query(q) }
             v.on_key(.Down, ui.Mods {}, .Move(1))
             v.on_key(.Up, ui.Mods {}, .Move(-1))

@@ -53,6 +53,18 @@ Ichr backs up unsaved text a few seconds after a change, also in tabs without a 
 
 The backups are in `~/.local/state/ichr/sicherung` or in `$XDG_STATE_HOME/ichr/sicherung`, on Windows in `%LOCALAPPDATA%\Ichr\Sicherung`. On Linux only your user can read the folder. Ichr deletes a backup as soon as you save, close the tab without saving, or quit Ichr. The text in it is not encrypted. Damaged backups get the ending `.defekt` and stay there.
 
+## Trust
+
+The Git settings of a project can start programs. So when you open a new folder with Git or a Blood package, Ichr asks **Vertraust du diesem Ordner?** (do you trust this folder?)
+
+* **Ja, merken** (yes, remember) applies for good, **Nur dieses Mal** (only this time) until you quit.
+* With **Nein** (no), Ichr starts neither Git nor the check on saving there. Editing, searching and the file tree still work, only the colours and marks from Git are missing. Ichr asks again at the next start.
+* You start `F5`, `F6`, `F7` and the terminal yourself. They always work.
+
+Trust applies to the whole project that the folder belongs to. It does not apply to folders above it, nor to another Git project inside it.
+
+To take it back, open **Bearbeiten**, **Vertraute Ordner**, delete the line and save. Or pick **Diesem Ordner vertrauen** in the command palette and then **Nein**.
+
 ## Settings
 
 Everything is plain text in `~/.config/ichr`, on Windows in `%APPDATA%\Ichr`.
@@ -60,8 +72,9 @@ Everything is plain text in `~/.config/ichr`, on Windows in `%APPDATA%\Ichr`.
 * `config`: style, font size, minimap and last session. Ichr rewrites this file when it closes.
 * `farben`: your own colours, for example `accent = #00ff88` under `[schwarz]`. Applies as soon as you save.
 * `bausteine`: your own snippets. `## word: description`, with the text below. `¦` marks the stops for Tab.
+* `vertraut`: folders you trust, one path per line.
 
-You can also open `farben` and `bausteine` from the menu **Bearbeiten**.
+You can also open `farben`, `bausteine` and `vertraut` from the menu **Bearbeiten**.
 
 ## Windows
 

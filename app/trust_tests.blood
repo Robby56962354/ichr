@@ -1,0 +1,113 @@
+namespace ichr
+
+test "the list of trusted folders is read and changed line by line" {
+    let t = "# Kopf\r\n/a/b\r\n\r\n/mit leer zeichen \n#/aus\n"
+    let l = read_trust(t)
+    assert l.len() == 2 && l[0] == "/a/b" && l[1] == "/mit leer zeichen "
+    let more = change_trust(t, "/a/bc", true)
+    assert read_trust(more).len() == 3 && more.starts_with("# Kopf\n") && more.contains("#/aus\n")
+    assert change_trust(more, "/a/bc", true) == more
+    let less = change_trust(more, "/a/b", false)
+    assert !read_trust(less).contains("/a/b") && read_trust(less).contains("/a/bc")
+    assert read_trust(change_trust("", "/x", true)) == ["/x"]
+}
+
+fn make_git(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/.git/objects")?
+    std.sys.Fs.make_dir_all("$dir/.git/refs")?
+    std.sys.Fs.write_atomic("$dir/.git/HEAD", "ref: refs/heads/main\n")?
+}
+
+test "trust belongs to one project, however its path is spelled" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ichr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp).clone()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", "$d/conf")
+            std.sys.Env.Test.set("APPDATA", "$d/conf")
+            make_git("$d/a/b")?
+            make_git("$d/a/bc")?
+            make_git("$d/a/b/fremd")?
+            std.sys.Fs.make_dir_all("$d/a/b/innen/tief")?
+            std.sys.Fs.make_dir_all("$d/ohne")?
+            // A folder inside a project belongs to it, a project inside another one does not.
+            assert trust_key("$d/a/b/innen/tief") == "$d/a/b"
+            assert trust_key("$d/a/b/fremd") == "$d/a/b/fremd"
+            assert trust_key("$d/ohne") == "$d/ohne" && trust_key("$d/a/../a/b/") == "$d/a/b"
+            let s = bare()
+            assert !s.trusts("$d/a/b") && !s.trusts("")
+            assert keep_trust("$d/a/b", true)
+            assert s.trusts(trust_key("$d/a/b/innen"))
+            for other in ["$d/a", "$d", "$d/a/bc", "$d/a/b/fremd", "$d/ohne", "/"] { assert !s.trusts(trust_key(other)) }
+            // Taking it back works at once, and a refusal in this window beats the list.
+            s.trust_not.push("$d/a/b")
+            assert !s.trusts("$d/a/b")
+            s.trust_not.clear()
+            assert keep_trust("$d/a/b", false) && !s.trusts("$d/a/b")
+            if !on_windows() {
+                std.sys.Fs.symlink("$d/a/b", "$d/link")?
+                assert trust_key("$d/link/innen") == "$d/a/b"
+            }
+        }
+    }
+}
+
+test "Git may not go past a broken repository" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ichr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp).clone()
+        make_git(d)?
+        assert git_stops_at(d)
+        std.sys.Fs.make_dir_all("$d/x/.git")?
+        assert trust_key("$d/x") == "$d/x" && !git_stops_at("$d/x")
+        std.sys.Fs.make_dir_all("$d/y")?
+        std.sys.Fs.write_atomic("$d/y/.git", "gitdir: ../anderswo\n")?
+        assert git_stops_at("$d/y") && !git_stops_at("$d/z")
+        std.sys.Fs.write_atomic("$d/.git/HEAD", "unsinn\n")?
+        assert !git_stops_at(d)
+    }
+}
+
+test "answers count for this window or for good" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ichr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp).clone()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", "$d/conf")
+            std.sys.Env.Test.set("APPDATA", "$d/conf")
+            std.sys.Fs.make_dir_all("$d/p")?
+            let s = bare()
+            s.root = "$d/p"
+            s.ask_trust()
+            assert s.asked.is_empty()
+            std.sys.Fs.write_atomic("$d/p/package.blood", "")?
+            s.ask_trust()
+            let key = s.asked.clone()
+            assert key == trust_key(s.root)
+            s.decide(.Once)
+            assert s.trusts(key) && !bare().trusts(key) && s.asked.is_empty()
+            s.asked = key.clone()
+            s.decide(.Never)
+            assert !s.trusts(key)
+            // A refused folder is not asked about again in this window.
+            s.ask_trust()
+            assert s.asked.is_empty()
+            s.asked = key.clone()
+            s.decide(.Always)
+            assert s.trusts(key) && bare().trusts(key)
+            // Closing the question changes nothing for a trusted folder and refuses any other.
+            s.asked = key.clone()
+            s.leave_trust()
+            assert s.trusts(key) && s.asked.is_empty()
+            s.asked = "$d/anders"
+            s.leave_trust()
+            assert !s.trusts("$d/anders") && s.trust_not.contains("$d/anders")
+            s.asked = key.clone()
+            s.decide(.Never)
+            assert !bare().trusts(key)
+        }
+    }
+}

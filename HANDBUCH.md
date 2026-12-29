@@ -53,6 +53,18 @@ Ichr sichert ungespeicherten Text wenige Sekunden nach der Änderung, auch in Ta
 
 Die Sicherungen liegen in `~/.local/state/ichr/sicherung` oder in `$XDG_STATE_HOME/ichr/sicherung`, unter Windows in `%LOCALAPPDATA%\Ichr\Sicherung`. Unter Linux kann nur dein Benutzer den Ordner lesen. Ichr löscht eine Sicherung, sobald du speicherst, den Tab ohne zu speichern schließt oder Ichr beendest. Der Text darin ist nicht verschlüsselt. Beschädigte Sicherungen bekommen die Endung `.defekt` und bleiben liegen.
 
+## Vertrauen
+
+Die Git Einstellungen eines Projekts können Programme starten. Öffnest du einen neuen Ordner mit Git oder einem Blood Paket, fragt Ichr deshalb: **Vertraust du diesem Ordner?**
+
+* **Ja, merken** gilt für immer, **Nur dieses Mal** bis zum Beenden.
+* Bei **Nein** startet Ichr dort weder Git noch die Prüfung beim Speichern. Bearbeiten, Suchen und Dateibaum gehen weiter, es fehlen nur die Farben und Markierungen von Git. Beim nächsten Start fragt Ichr wieder.
+* `F5`, `F6`, `F7` und das Terminal startest du selbst. Sie gehen immer.
+
+Das Vertrauen gilt für das ganze Projekt, zu dem der Ordner gehört. Für Ordner darüber gilt es nicht, und auch nicht für ein fremdes Git Projekt, das darin liegt.
+
+Zurücknehmen kannst du es unter **Bearbeiten**, **Vertraute Ordner**: Zeile löschen und speichern. Oder du wählst in der Befehlspalette **Diesem Ordner vertrauen** und dann **Nein**.
+
 ## Einstellungen
 
 Alles liegt als Text in `~/.config/ichr`, unter Windows in `%APPDATA%\Ichr`.
@@ -60,8 +72,9 @@ Alles liegt als Text in `~/.config/ichr`, unter Windows in `%APPDATA%\Ichr`.
 * `config`: Stil, Schriftgröße, Minimap und letzte Sitzung. Ichr schreibt die Datei beim Beenden neu.
 * `farben`: eigene Farben, zum Beispiel `accent = #00ff88` unter `[schwarz]`. Gilt ab dem Speichern.
 * `bausteine`: eigene Textbausteine. `## wort: Beschreibung`, darunter der Text. `¦` markiert Stellen für Tab.
+* `vertraut`: Ordner, denen du vertraust, ein Pfad je Zeile.
 
-`farben` und `bausteine` öffnest du auch über das Menü **Bearbeiten**.
+`farben`, `bausteine` und `vertraut` öffnest du auch über das Menü **Bearbeiten**.
 
 ## Windows
 

@@ -181,7 +181,7 @@ fn State.bring_back(mut s: State, k: Kept) -> bool needs { std.sys.Fs } {
 }
 
 /// Brings back what an earlier window left. Each file first moves into this window's folder, so that only one window gets it.
-fn State.recover(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+fn State.recover(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let all = std.mem.take(mut s.found)
     let n: u64 = 0
     let taken = false

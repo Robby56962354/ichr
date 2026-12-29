@@ -419,7 +419,7 @@ fn State.requests(mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys
 }
 
 /// Opens `path` with lines `a` to `b` marked; the focus stays where it is.
-fn State.present(mut s: State, path: str, a: u64, b: u64, said: str) needs { std.sys.Fs, std.sys.Process } {
+fn State.present(mut s: State, path: str, a: u64, b: u64, said: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !s.open_file(path) { return }
     let i = s.active
     if a > 0 {
@@ -444,7 +444,7 @@ pub fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
 }
 
 /// Notices files that another program changed: reloads open ones and, while a program in the terminal works, opens what it changed.
-pub fn State.disk_look(mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+pub fn State.disk_look(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let news = false
     // Newest change so far: time, path and the first line that differs.
     let fresh: (i64, str, u64) = (0, "", 0)
@@ -487,14 +487,14 @@ pub fn State.disk_look(mut s: State) -> bool needs { std.sys.Fs, std.sys.Process
         if grown { s.reload(); s.git_files(); news = true }
     }
     // What Git ignores, such as logs and build results, stays closed.
-    let known = s.branch.is_empty() || fresh.2 > 0
+    let known = s.branch.is_empty() || fresh.2 > 0 || (fresh.0 > 0 && !s.trusts(trust_key(s.root)))
     for t in s.touched { if fresh.1 == t.0 || fresh.1.starts_with("${t.0}/") { known = true } }
     if fresh.0 > 0 && known && s.follow && s.in_term && s.ask is .None && s.menu is .None && !s.terms.is_empty() { s.show_change(fresh.1, fresh.2) }
     if news { s.settle() }
     news
 }
 
-fn State.show_change(mut s: State, path: str, line: u64) needs { std.sys.Fs, std.sys.Process } {
+fn State.show_change(mut s: State, path: str, line: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if read_small(path) is .None { return }
     let keep = s.picked.clone()
     if !s.open_file(path) { s.picked = keep; s.note = ""; s.alarm = false; return }

@@ -131,7 +131,7 @@ fn State.walk(mut s: State) needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
-pub fn State.open_file(mut s: State, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+pub fn State.open_file(mut s: State, path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     s.picked = path.clone()
     for i in 0..s.tabs.len() { if s.tabs[i].path == path { s.active = i; return true } }
     if size_of(path) > FILE_MAX { s.fail_note("${s.shown(path)} ist größer als ${FILE_MAX / 1_000_000} MB"); return false }
@@ -150,12 +150,13 @@ pub fn State.open_file(mut s: State, path: str) -> bool needs { std.sys.Fs, std.
     true
 }
 
-pub fn State.open_root(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+pub fn State.open_root(mut s: State, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     s.root = path.clone()
     s.nodes.clear()
     s.picked = ""
     s.reload()
     s.find_branch()
+    s.ask_trust()
     s.git_files()
     s.learn()
 }
@@ -237,6 +238,8 @@ pub fn State.show(mut s: State, ask: Ask) needs { std.sys.Fs, std.sys.Env, std.s
         .OpenFile => s.query = "${s.root}/"
         .NewFile | .NewFolder => { let d = s.home_dir(); s.query = if d == s.root { "" } else { "${s.shown(d)}/" } }
         .Rename | .CopyFile => s.query = s.shown(s.picked)
+        // Enter pressed by mistake must not change anything.
+        .Trust => s.pick = if s.trusts(s.asked) { 0 } else { 2 }
         _ => {}
     }
     s.refill()
@@ -337,6 +340,11 @@ fn State.refill(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
             items.push(Item { label: "Verwerfen", hint: "löscht die Sicherung", act: .Forget })
             items.push(Item { label: "Später", hint: "fragt beim nächsten Start", act: .Later })
         }
+        .Trust => {
+            items.push(Item { label: "Ja, merken", hint: "Git und Prüfen dürfen starten", act: .Trust(.Always) })
+            items.push(Item { label: "Nur dieses Mal", hint: "bis Ichr endet", act: .Trust(.Once) })
+            items.push(Item { label: "Nein", hint: "nur lesen und bearbeiten", act: .Trust(.Never) })
+        }
         .Quit => {
             items.push(Item { label: "Alles speichern und beenden", act: .SaveQuit })
             items.push(Item { label: "Beenden ohne zu speichern", act: .DropQuit })
@@ -395,7 +403,7 @@ fn State.start(mut s: State, verb: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.
     cmds.after(std.time.millis(80), .Poll(s.job_n))
 }
 
-fn State.poll(mut s: State, n: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process } {
+fn State.poll(mut s: State, n: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if n != s.job_n || s.job.is_empty() { return }
     let log = "${s.job_dir}/$n.log"
     let end: Option<str> = try { Option.Some(text_of("$log.done", 100)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
@@ -448,7 +456,7 @@ fn State.home_short(s: State, path: str) -> str needs { std.sys.Env } {
     if !home.is_empty() && path.starts_with("$home/") { "~${path[home.len()..path.len()].clone()}" } else { path.clone() }
 }
 
-fn State.visit(mut s: State, path: str, line: u64, col: u64) needs { std.sys.Fs, std.sys.Process } {
+fn State.visit(mut s: State, path: str, line: u64, col: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !s.open_file(path) { return }
     let at = s.tabs[s.active].at(if line > 0 { line - 1 } else { 0 }, if col > 0 { col - 1 } else { 0 })
     s.tabs[s.active].place(at, false)
@@ -468,12 +476,13 @@ fn State.run(mut s: State, c: Cmd, host: u64, mut cmds: ui.Cmds<Msg>)
         .Save => if s.save() {
             let own = conf_dir()
             if s.tabs[s.active].path.starts_with("$own/") { s.load_own() }
+            if s.tabs[s.active].path == "$own/$TRUST_NAME" { s.trust_not.clear(); s.git_again() }
             let now = s.active
             s.git_base(now)
             s.git_files()
             // Problems show up in the lines themselves, so the check runs without opening the panel.
             let whole = there(join_path(s.root, "package.blood")) || there(join_path(s.root, "workspace.blood"))
-            if s.auto && s.job.is_empty() && whole && s.tabs[now].lang == "blood" { s.quiet = true; s.start("check", mut cmds) }
+            if s.auto && s.job.is_empty() && whole && s.tabs[now].lang == "blood" && s.trusts(trust_key(s.root)) { s.quiet = true; s.start("check", mut cmds) }
         }
         .SaveAs => if has { s.show(.SaveAs) }
         .Files => s.show(.Files)
@@ -579,6 +588,8 @@ fn State.run(mut s: State, c: Cmd, host: u64, mut cmds: ui.Cmds<Msg>)
         .TermFind => s.term_in(.OpenFind, host)
         .TermShut => if s.term_ix() is .Some(k) { s.shut_term(k); cmds.focus(s.home()) }
         .Looks => s.choosing = true
+        .TrustAsk => { s.asked = trust_key(s.root); if s.asked.is_empty() { s.fail_note("Der Ordner lässt sich nicht auflösen") } else { s.show(.Trust) } }
+        .TrustList => s.open_own(TRUST_NAME)
         .Styles => s.open_own("farben")
         .Snippets => s.open_own("bausteine")
         .Minimap => s.minimap = !s.minimap
@@ -659,6 +670,7 @@ fn State.act(mut s: State, host: u64, mut cmds: ui.Cmds<Msg>)
         .Recover => s.take_back = true
         .Forget => s.forget_found()
         .Later => s.found.clear()
+        .Trust(how) => s.decide(how)
         .Cancel => {}
     }
 }
@@ -878,13 +890,13 @@ pub fn on(mut s: State, move msg: Msg, host: u64, mut cmds: ui.Cmds<Msg>)
         }
         .Tab(i) => if i < s.tabs.len() { s.active = i; s.picked = s.tabs[i].path.clone(); cmds.focus(code_id()) }
         .Shut(i) => if i < s.tabs.len() { s.active = i; s.run(.CloseTab, host, mut cmds) }
-        .Query(q) => { s.query = move q; s.pick = 0; s.refill() }
+        .Query(q) => { s.query = move q; if !(s.ask is .Trust) { s.pick = 0 }; s.refill() }
         .Move(d) => if !s.items.is_empty() {
             let n = s.items.len().to_i64()
             s.pick = ((s.pick.to_i64() + d + n) % n).to_u64()
         }
         .Pick(at) => { if at is .Some(i) { s.pick = i }; s.act(host, mut cmds) }
-        .Dismiss => { if s.ask is .Recover { s.found.clear() }; s.ask = .None; if !s.in_term && s.active < s.tabs.len() { let i = s.active; s.tabs[i].more.clear() }; cmds.focus(s.home()) }
+        .Dismiss => { if s.ask is .Recover { s.found.clear() }; if s.ask is .Trust { s.leave_trust() }; s.ask = .None; if !s.in_term && s.active < s.tabs.len() { let i = s.active; s.tabs[i].more.clear() }; cmds.focus(s.home()) }
         .FindText(q) => {
             s.find = move q
             if s.active < s.tabs.len() && !s.find.is_empty() { let _ = s.tabs[s.active].find(s.find, true, true, o); s.reveal() }
@@ -929,7 +941,10 @@ pub fn on(mut s: State, move msg: Msg, host: u64, mut cmds: ui.Cmds<Msg>)
     if s.side is .Some(k) { if k < s.tabs.len() { let to = s.tabs[k].top + s.side_top + 200; s.tabs[k].highlight(to) } }
     s.look_around()
     // Questions from the start wait until nothing else is open.
-    if s.ask is .None && s.menu is .None && !s.choosing && !s.quit && !s.found.is_empty() && !s.take_back { s.show(.Recover); cmds.focus(ask_id()) }
+    if s.ask is .None && s.menu is .None && !s.choosing && !s.quit {
+        if !s.found.is_empty() && !s.take_back { s.show(.Recover) } else if !s.asked.is_empty() { s.show(.Trust) }
+        if !(s.ask is .None) { cmds.focus(ask_id()) }
+    }
 }
 
 /// Every Blood file under `dir`.

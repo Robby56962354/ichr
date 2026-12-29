@@ -141,7 +141,7 @@ pub fn State.open_own(mut s: State, name: str) needs { std.sys.Fs, std.sys.Env, 
     if dir.is_empty() { s.fail_note("Kein Ordner für Einstellungen: HOME ist nicht gesetzt"); return }
     let path = "$dir/$name"
     if !there(path) {
-        let text = if name == "agenten" { AGENTS_HEAD.clone() } else if name == "farben" {
+        let text = if name == "agenten" { AGENTS_HEAD.clone() } else if name == TRUST_NAME { TRUST_HEAD.clone() } else if name == "farben" {
             let t = "# Eigene Farben. Speichern genügt, der Editor übernimmt sie sofort.\n# Eine Zeile wie [schwarz] begrenzt die folgenden Farben auf einen Stil:\n# [klassisch] [vaporwave] [schwarz] [weiss] [alle]\n#\n# Namen: ${std.text.join([c.clone() for c in COLOR_NAMES], " ")}\n#\n# [schwarz]\n# accent = #fe0000\n"
             t
         } else {
@@ -152,11 +152,14 @@ pub fn State.open_own(mut s: State, name: str) needs { std.sys.Fs, std.sys.Env, 
     let _ = s.open_file(path)
 }
 
-/// Runs `git` and returns what it printed; `.None` when it failed or is missing.
-fn git(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+/// Runs `git` and returns what it printed; `.None` when it failed, is missing, or folder `dir` is not trusted.
+/// Every use of Git goes through here, because a project's Git settings can name programs to start.
+fn State.git(s: State, dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let key = trust_key(dir)
+    if !s.trusts(key) || !git_stops_at(key) { return .None }
     let cmd = std.sys.command("git")
-    // A project's own Git settings may name programs to start; looking at it must not start them.
-    for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", if on_windows() { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }] { std.sys.arg(mut cmd, a.clone()) }
+    // Even in a trusted project, looking at it starts no more than it has to.
+    for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", if on_windows() { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }, "-c", "safe.bareRepository=explicit"] { std.sys.arg(mut cmd, a.clone()) }
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, dir)
     for a in args { std.sys.arg(mut cmd, a) }
@@ -164,22 +167,22 @@ fn git(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
 }
 
 /// Reads the committed text of tab `i`.
-pub fn State.git_base(mut s: State, i: u64) needs { std.sys.Process, std.sys.Fs } {
+pub fn State.git_base(mut s: State, i: u64) needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     if s.branch.is_empty() || i >= s.tabs.len() || s.tabs[i].path.is_empty() { return }
     let dir = parent_of(s.tabs[i].path) catch { std.NotFound { .. } => return }
     let spec = "HEAD:./${s.tabs[i].name}"
-    s.tabs[i].base = git(dir, ["show", "--no-textconv", "--no-ext-diff", spec])
+    s.tabs[i].base = s.git(dir, ["show", "--no-textconv", "--no-ext-diff", spec])
     s.tabs[i].marked = .None
     s.tabs[i].compare()
 }
 
 /// Asks Git which files are new or changed, to colour the tree.
-pub fn State.git_files(mut s: State) needs { std.sys.Process } {
+pub fn State.git_files(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     s.touched.clear()
     if s.branch.is_empty() { return }
-    let .Some(top) = git(s.root, ["rev-parse", "--show-toplevel"]) else { return }
+    let .Some(top) = s.git(s.root, ["rev-parse", "--show-toplevel"]) else { return }
     let base = std.text.trim(top)
-    let .Some(out) = git(s.root, ["status", "--porcelain", "-z", "--untracked-files=all", "--", "."]) else { return }
+    let .Some(out) = s.git(s.root, ["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=dirty", "--", "."]) else { return }
     let skip = false
     for e in out.split("\u{0}") {
         // A renamed file is followed by its old name.

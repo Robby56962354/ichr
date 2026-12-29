@@ -9,13 +9,13 @@ pub enum Cmd {
     Bigger, Smaller, ResetSize, NextTab, PrevTab, SelectAll, SelectLine, SelectWord, SelectTop
     SelectBottom, Find, FindNext, FindPrev, ProjectFind, Files, Symbols, Declaration, Goto, Suggest
     Tree, Reveal, NewIn, FolderIn, Rename, CopyFile, Trash, Palette, About, Quit
-    SelectNext, CursorUp, CursorDown, Split, OtherPane, Minimap, AutoCheck, Styles, Snippets, Looks
+    SelectNext, CursorUp, CursorDown, Split, OtherPane, Minimap, AutoCheck, Styles, Snippets, Looks, TrustAsk, TrustList
     Terminal, NewTerm, Agents, AgentNote, AgentList, Follow, TermCopy, TermPaste, TermFind, TermShut
 }
 
 pub struct CmdInfo { cmd: Cmd, name: str, keys: str }
 
-pub const COMMANDS: [CmdInfo; 79] = [
+pub const COMMANDS: [CmdInfo; 81] = [
     CmdInfo { cmd: .Terminal, name: "Terminal: Anzeigen oder verstecken", keys: "F4" },
     CmdInfo { cmd: .NewTerm, name: "Terminal: Neues Terminal", keys: "Umschalt+F4" },
     CmdInfo { cmd: .Agents, name: "Agent: Starten …", keys: "Strg+Umschalt+A" },
@@ -94,6 +94,8 @@ pub const COMMANDS: [CmdInfo; 79] = [
     CmdInfo { cmd: .AutoCheck, name: "Blood: Prüfen beim Speichern an/aus", keys: "" },
     CmdInfo { cmd: .Styles, name: "Einstellungen: Eigene Farben", keys: "" },
     CmdInfo { cmd: .Snippets, name: "Einstellungen: Eigene Bausteine", keys: "" },
+    CmdInfo { cmd: .TrustAsk, name: "Einstellungen: Diesem Ordner vertrauen …", keys: "" },
+    CmdInfo { cmd: .TrustList, name: "Einstellungen: Vertraute Ordner", keys: "" },
     CmdInfo { cmd: .Looks, name: "Einstellungen: Stil wählen", keys: "" },
 ]
 
@@ -125,7 +127,7 @@ pub fn menu_rows(i: u64) -> Vec<Row> {
             ("-Speichern", .Save), ("Speichern unter …", .SaveAs), ("Alle speichern", .SaveAll), ("-Tab schließen", .CloseTab), ("-Beenden", .Quit)])
         1 => rows([("Rückgängig", .Undo), ("Wiederholen", .Redo), ("-Ausschneiden", .Cut), ("Kopieren", .Copy), ("Pfad kopieren", .CopyPath), ("Einfügen", .Paste), ("Alles auswählen", .SelectAll)
             ("-Kommentar an/aus", .Comment), ("Einrücken", .Indent), ("Ausrücken", .Outdent), ("Zeile nach oben", .LineUp), ("Zeile nach unten", .LineDown), ("Zeilen verdoppeln", .Duplicate), ("Zeile löschen", .DeleteLine), ("Zeilen verbinden", .Join)
-            ("-Großbuchstaben", .Upper), ("Kleinbuchstaben", .Lower), ("-Stil wählen …", .Looks), ("Eigene Farben …", .Styles), ("Eigene Bausteine …", .Snippets)])
+            ("-Großbuchstaben", .Upper), ("Kleinbuchstaben", .Lower), ("-Stil wählen …", .Looks), ("Eigene Farben …", .Styles), ("Eigene Bausteine …", .Snippets), ("Vertraute Ordner …", .TrustList)])
         2 => rows([("Schrift größer", .Bigger), ("Schrift kleiner", .Smaller), ("Schrift zurücksetzen", .ResetSize), ("-Dateibaum an/aus", .Tree), ("Ausgabe an/aus", .Panel), ("Minimap an/aus", .Minimap), ("-Teilen oder vereinen", .Split), ("Andere Hälfte", .OtherPane), ("-Nächster Tab", .NextTab), ("Vorheriger Tab", .PrevTab)])
         3 => rows([("Nächstes gleiches Wort dazu", .SelectNext), ("Cursor darüber", .CursorUp), ("Cursor darunter", .CursorDown), ("-Bis zum Anfang", .SelectTop), ("Bis zum Ende", .SelectBottom), ("-Zeile auswählen", .SelectLine), ("Wort auswählen", .SelectWord), ("Alles auswählen", .SelectAll)])
         4 => rows([("In Datei suchen", .Find), ("Weitersuchen", .FindNext), ("Rückwärts suchen", .FindPrev), ("-Im Projekt suchen", .ProjectFind), ("Datei im Projekt …", .Files), ("-Symbol in Datei …", .Symbols), ("Gehe zur Deklaration", .Declaration), ("Gehe zu Zeile …", .Goto)])
@@ -140,12 +142,12 @@ pub fn menu_rows(i: u64) -> Vec<Row> {
 pub struct Menu { which: u64, at: Option<u64> = .None, x: f32 = 0.0, y: f32 = 0.0 }
 
 /// What a palette row does when picked.
-pub enum Act { Cmd(Cmd), Open(str), Folder(str), SaveTo(str), Goto(u64), SaveClose, DropClose, SaveQuit, DropQuit, Cancel, At { path: str, line: u64 }, Create(str), CreateDir(str), RenameTo(str), CopyTo(str), TrashIt, Search(str), Agent { line: str, name: str, fresh: bool }, TakeMine, TakeTheirs, Recover, Forget, Later }
+pub enum Act { Cmd(Cmd), Open(str), Folder(str), SaveTo(str), Goto(u64), SaveClose, DropClose, SaveQuit, DropQuit, Cancel, At { path: str, line: u64 }, Create(str), CreateDir(str), RenameTo(str), CopyTo(str), TrashIt, Search(str), Agent { line: str, name: str, fresh: bool }, TakeMine, TakeTheirs, Recover, Forget, Later, Trust(Trust) }
 
 pub struct Item { label: str, hint: str = "", act: Act }
 
 @derive(Copy, Eq)
-pub enum Ask { None, Commands, Files, OpenFile, Goto, SaveAs, Folder, Close, Quit, Symbols, NewFile, NewFolder, Rename, CopyFile, Trash, Project, About, Agents, Clash, Recover }
+pub enum Ask { None, Commands, Files, OpenFile, Goto, SaveAs, Folder, Close, Quit, Symbols, NewFile, NewFolder, Rename, CopyFile, Trash, Project, About, Agents, Clash, Recover, Trust }
 
 pub struct Node { path: str, name: str, depth: u64, dir: bool, open: bool = false }
 
@@ -241,6 +243,10 @@ pub struct State {
     post: str = ""
     /// Open what an agent changes.
     follow: bool = true
+    /// Folders trusted or refused until this window ends, and the one to ask about, "" for none.
+    trust_now: Vec<str> = []
+    trust_not: Vec<str> = []
+    asked: str = ""
     /// This window's own folder for backups, "" until the first one, and the numbers of those in it.
     keep_dir: str = ""
     kept: Vec<u64> = []
