@@ -1,0 +1,22 @@
+Ichr für Linux (x86_64)
+
+Einrichten, ohne sudo:
+  ./installieren.sh
+
+Danach steht Ichr im Startmenü. Im Terminal startet es mit: ichr ORDNER
+Ohne Einrichten geht es auch: ./ichr ORDNER
+Entfernen: ./installieren.sh --entfernen
+
+Gebraucht werden glibc ab 2.38 und ein Vulkan-Treiber.
+Das passt zu Ubuntu ab 24.04, Debian ab 13, Fedora ab 39 und Arch.
+
+Fehlt ein Paket:
+  Ubuntu, Debian: sudo apt install mesa-vulkan-drivers libvulkan1 libwayland-client0 libxcb1 libxcb-randr0 libxkbcommon0 libfreetype6 libharfbuzz0b libfontconfig1 libdbus-1-3 fonts-dejavu-core
+  Arch: sudo pacman -S --needed wayland libxcb libxkbcommon freetype2 harfbuzz fontconfig dbus vulkan-icd-loader ttf-dejavu
+Unter Arch kommt der Vulkan-Treiber passend zur Grafikkarte dazu: vulkan-radeon, vulkan-intel oder nvidia-utils.
+
+Blood brauchst du nur zum Starten, Testen und Prüfen von Programmen (F5 bis F8).
+Einstellungen liegen in ~/.config/ichr.
+Ein externer Programmieragent kann Inhalte an seinen Anbieter senden, sobald du ihn startest.
+
+Quellcode und Hilfe: https://github.com/Robby56962354/ichr
