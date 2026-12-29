@@ -66,6 +66,7 @@ Danach liegen `ichr-VERSION-windows-x64.zip` und `SHA256SUMS.txt` in `dist`. Das
 | `app/state.blood` | Zustand, Befehlsliste, Fehler vom Compiler |
 | `app/update.blood` | was jede Aktion tut |
 | `app/files.blood`, `app/settings.blood` | Projektordner, Git, Einstellungen |
+| `app/backup.blood` | Sicherung von ungespeichertem Text |
 | `app/system.blood` | alles, was unter Windows anders ist |
 | `app/term.blood` | Terminals, Agenten, Änderungen auf der Platte |
 | `app/index.blood`, `app/complete.blood` | Deklarationen lesen, Vorschläge |

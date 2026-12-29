@@ -1,0 +1,137 @@
+namespace ichr
+
+fn bare() -> State { State { root: "/p", known: Known {}, comp: Comp {}, cell: ui.terminal.CellMetrics.default_mono(), seen_files: Map.new() } }
+
+test "a backup comes back exactly as it was" {
+    for k in [
+        Kept { path: "/p/größe.blood", text: "Grüße 🦀 und 👩‍👩‍👧\n", at: 1_700_000_000_000_000_000, stamp: 42, was: 7 }
+        Kept { path: "", text: "ohne Namen\r\nzweite Zeile\r\n" }
+        Kept { path: "/a b/c\nd", text: "" }
+        Kept { path: "C:/x/y.blood", text: "ichr-sicherung 1 9 9\n0 0 0 0\n", at: -1, stamp: -5, was: 0xffff_ffff_ffff_ffffu64 }
+    ] {
+        let got = read_kept(write_kept(k))
+        assert got == .Some(k.clone())
+    }
+}
+
+test "a damaged backup is refused" {
+    let good = write_kept(Kept { path: "/p/a", text: "eins zwei drei" })
+    assert read_kept(good) is .Some(_)
+    for n in 0..good.len() { assert read_kept(good[0..n].clone()) is .None }
+    assert read_kept("$good.") is .None
+    assert read_kept(std.text.replace(good, "zwei", "zwoi")) is .None
+    assert read_kept(std.text.replace(good, "/p/a", "/p/b")) is .None
+    assert read_kept("ichr-sicherung 2${good[16..good.len()]}") is .None
+    assert read_kept("") is .None && read_kept("irgendwas\n") is .None
+    // A path length past the end, with a checksum that fits.
+    let body = "0 0 0 99\nkurz"
+    assert read_kept("ichr-sicherung 1 ${print_of(body)} ${body.len()}\n$body") is .None
+}
+
+test "the age of a backup reads well" {
+    let min: i64 = 60_000_000_000
+    let all: Vec<Found> = [Found { file: "a", kept: Kept { path: "", text: "", at: min } }, Found { file: "b", kept: Kept { path: "", text: "", at: 2 * min } }]
+    assert age_of(all, 2 * min + 5) == ", zuletzt gerade eben" && age_of(all, 3 * min) == ", zuletzt vor 1 Minute"
+    assert age_of(all, 62 * min) == ", zuletzt vor 1 Stunde" && age_of(all, 2 * min + 3 * 1_440 * min) == ", zuletzt vor 3 Tagen"
+    assert age_of(all, min) == ""
+}
+
+test "folders of windows are told from others" {
+    assert window_of("123-45") == .Some((123, 45))
+    assert window_of("123") is .None && window_of("a-b") is .None && window_of("1-2-3") is .None && window_of("0-1") is .None
+}
+
+test "only text of windows that are gone is offered" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ichr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = "${std.r#test.TempDir.path(tmp)}/sicherung"
+        let mine = std.sys.Process.pid()
+        let text = write_kept(Kept { path: "/p/a.blood", text: "neu" })
+        // The first folder's window holds its lock; the others' are free, although one names a running process.
+        for d in ["1-$mine", "2-$mine", "3-$mine", "4-$mine"] {
+            assert own_folder("$base/$d")
+            std.sys.Fs.write_atomic("$base/$d/fenster", "")?
+        }
+        std.sys.Fs.write_atomic("$base/1-$mine/1.sicherung", text)?
+        std.sys.Fs.write_atomic("$base/2-$mine/1.sicherung", text)?
+        std.sys.Fs.write_atomic("$base/3-$mine/1.sicherung", "kaputt")?
+        std.sys.Fs.make_dir_all("$base/fremd")?
+        let fd = std.sys.Fs.open("$base/1-$mine/fenster", .ReadWrite)?
+        let held = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        let (all, broken) = left_behind(base, 10)
+        let (again, more) = left_behind(base, 4_000_000_000_000)
+        std.sys.Fs.close_quiet(move fd)
+        assert held
+        assert all.len() == 1 && all[0].file == "$base/2-$mine/1.sicherung" && all[0].kept.text == "neu"
+        assert broken == 1 && there("$base/3-$mine/1.sicherung.defekt") && !there("$base/3-$mine/1.sicherung")
+        // Folders with something in them stay, and so does what is not a window's; an empty one goes once it is old.
+        assert again.len() == 1 && more == 0 && !there("$base/4-$mine")
+        assert there("$base/1-$mine") && there("$base/2-$mine") && there("$base/3-$mine") && there("$base/fremd")
+        assert left_behind(base, 10).0.len() == 2
+    }
+}
+
+test "a backup exists only while its tab is unsaved" {
+    provide { std.sys.MemFs } {
+        let s = bare()
+        s.keep_dir = "/s"
+        std.sys.Fs.make_dir_all("/s")?
+        s.tabs.push(Buffer.new("/p/a", "alt"))
+        s.tabs.push(Buffer.new("", ""))
+        assert !s.behind() && s.due(1).is_empty()
+        s.tabs[0].type_text("x")
+        s.tabs[1].type_text("y")
+        assert s.behind()
+        assert write_all_kept(s.due(5)).is_empty()
+        assert !s.behind() && s.due(6).is_empty()
+        let .Some(k) = read_kept(std.sys.Fs.read_text("/s/1.sicherung")?) else { return }
+        assert k == Kept { path: "/p/a", text: "xalt", at: 5, stamp: 0, was: print_of("alt") }
+        s.sweep()
+        assert s.kept.len() == 2
+        // Undone, and closed without saving.
+        assert s.tabs[0].undo()
+        s.drop_tab(1)
+        s.sweep()
+        assert s.kept.is_empty() && std.sys.Fs.list("/s")?.is_empty()
+        s.tabs[0].type_text("z")
+        assert write_all_kept(s.due(7)).is_empty() && there_in_mem("/s/3.sicherung")
+        s.tabs[0].mark_saved()
+        s.sweep()
+        assert !there_in_mem("/s/3.sicherung")
+    }
+}
+
+fn there_in_mem(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+test "a failed backup is told once and tried again" {
+    let s = bare()
+    s.keep_dir = "/s"
+    s.tabs.push(Buffer.new("", ""))
+    s.tabs[0].type_text("x")
+    let all = s.due(1)
+    s.keep_failed([all[0].0.clone()])
+    assert s.behind() && s.alarm && s.keep_wait > 0
+    s.note = ""
+    s.keep_failed([])
+    assert s.note.is_empty()
+}
+
+test "revived text is unsaved and never overwrites a newer file unasked" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ichr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/a.txt"
+        std.sys.Fs.write_atomic(path, "alt\n")?
+        let k = Kept { path: path.clone(), text: "älter und neu\n", stamp: 1, was: print_of("alt\n") }
+        let b = revive(k)
+        assert b.dirty && !b.clash && b.path == path && b.doc.to_str() == "älter und neu\n"
+        assert b.undo() && b.doc.to_str() == "alt\n" && !b.dirty
+        std.sys.Fs.write_atomic(path, "von anderswo\n")?
+        assert revive(k).clash && revive(k).dirty
+        assert std.sys.Fs.read_text(path)? == "von anderswo\n"
+        assert !revive(Kept { path: path.clone(), text: "von anderswo\n" }).dirty
+        let bare_text = revive(Kept { path: "", text: "a\r\nb" })
+        assert bare_text.dirty && bare_text.path.is_empty() && !bare_text.clash
+    }
+}

@@ -18,7 +18,7 @@
 | `Ctrl+B`, `F2` | file tree, rename |
 | `F5`, `F6`, `F7`, `F8` | run, test, check, next error |
 
-Running, testing and checking need [Blood](https://github.com/anomalyco/blood) to be installed. Ichr saves all changed files first. When you save, Ichr checks the project in the background and writes errors behind the line.
+Running, testing and checking need [Blood](https://github.com/anomalyco/blood) to be installed. Before `F5`, `F6` and `F7`, Ichr saves all changed files. When you save yourself, Ichr checks the project in the background, leaves other unsaved files alone and writes errors behind the line.
 
 ## Suggestions
 
@@ -42,6 +42,16 @@ My agent = command --option "text with spaces"
 * With `ichr zeige FILE:FROM-TO "note"` an agent can show you a place. `{hinweis}` in your command explains to it how that works, in German.
 * If you have unsaved changes, your text stays. When you save, Ichr asks which version to keep.
 * An external agent can send content to its provider as soon as you start it.
+
+## Unsaved text
+
+Ichr backs up unsaved text a few seconds after a change, also in tabs without a file name. If Ichr crashes or you log out, it asks at the next start:
+
+* **Wiederherstellen** (restore) opens the text as an unsaved tab. Your file only changes when you save. If another program has changed it in the meantime, Ichr asks first.
+* **Verwerfen** (discard) deletes the backup.
+* **Später** (later) keeps it and asks again at the next start.
+
+The backups are in `~/.local/state/ichr/sicherung` or in `$XDG_STATE_HOME/ichr/sicherung`, on Windows in `%LOCALAPPDATA%\Ichr\Sicherung`. On Linux only your user can read the folder. Ichr deletes a backup as soon as you save, close the tab without saving, or quit Ichr. The text in it is not encrypted. Damaged backups get the ending `.defekt` and stay there.
 
 ## Settings
 

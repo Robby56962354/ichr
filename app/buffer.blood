@@ -41,6 +41,9 @@ pub struct Buffer {
     stamp: i64 = 0
     /// Another program changed the file while this text has unsaved changes.
     clash: bool = false
+    /// Number of this text's backup, 0 when it has none, and the revision that it holds.
+    keep: u64 = 0
+    keep_rev: Option<u64> = .None
 }
 
 /// How a line differs from the last commit; `Cut` means lines are missing above it.

@@ -65,12 +65,26 @@ pub fn local_data() -> str needs { std.sys.Env } {
     if base.is_empty() { "${home_folder()}/AppData/Local/Ichr" } else { "$base/Ichr" }
 }
 
+/// Folder for unsaved text that has to outlive a crash, "" when the system names none.
+pub fn backup_folder() -> str needs { std.sys.Env } {
+    if on_windows() { return "${local_data()}/Sicherung" }
+    let base = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if base.starts_with("/") { return "$base/ichr/sicherung" }
+    let home = home_folder()
+    if home.is_empty() { "" } else { "$home/.local/state/ichr/sicherung" }
+}
+
 pub fn work_folder() -> str needs { std.sys.Fs, std.sys.Env } {
     if on_windows() { return slash(std.path.resolve(".") catch { std.sys.IoError { .. } => "C:/" }) }
     std.sys.Env.var("PWD") ?? "/"
 }
 
 fn windows_folder() -> str needs { std.sys.Env } { slash(std.sys.Env.var("SystemRoot") ?? "C:/Windows") }
+
+/// Whether the X server or compositor of window `host` has ended; a window without one refuses even its own title.
+pub fn display_gone(host: u64, title: str) -> bool needs { ui.WindowHost } {
+    std.os.target() is .Linux && host != 0 && ui.WindowHost.set_title(host, title) == 0
+}
 
 /// Whether process `pid` still runs.
 pub fn runs(pid: u64) -> bool needs { std.sys.Process } {

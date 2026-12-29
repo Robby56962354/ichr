@@ -66,6 +66,7 @@ You will find `ichr-VERSION-windows-x64.zip` and `SHA256SUMS.txt` in `dist`. The
 | `app/state.blood` | state, command list, compiler errors |
 | `app/update.blood` | what each action does |
 | `app/files.blood`, `app/settings.blood` | project folder, Git, settings |
+| `app/backup.blood` | backups of unsaved text |
 | `app/system.blood` | everything that differs on Windows |
 | `app/term.blood` | terminals, agents, changes on disk |
 | `app/index.blood`, `app/complete.blood` | reading declarations, suggestions |

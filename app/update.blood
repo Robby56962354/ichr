@@ -332,6 +332,11 @@ fn State.refill(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
             items.push(Item { label: "Fassung von der Platte laden", act: .TakeTheirs })
             items.push(Item { label: "Abbrechen", act: .Cancel })
         }
+        .Recover => {
+            items.push(Item { label: "Wiederherstellen", hint: found_names(s.found), act: .Recover })
+            items.push(Item { label: "Verwerfen", hint: "löscht die Sicherung", act: .Forget })
+            items.push(Item { label: "Später", hint: "fragt beim nächsten Start", act: .Later })
+        }
         .Quit => {
             items.push(Item { label: "Alles speichern und beenden", act: .SaveQuit })
             items.push(Item { label: "Beenden ohne zu speichern", act: .DropQuit })
@@ -347,7 +352,8 @@ fn quote_ok(path: str) -> bool { !path.is_empty() }
 /// Runs `blood VERB` in the open folder through `sh`, with its output in a file that `Poll` reads.
 fn State.start(mut s: State, verb: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys } {
     if !s.job.is_empty() { s.note = "blood ${s.job} läuft noch. Zuerst stoppen."; return }
-    if !s.save_named() { return }
+    // The check after saving is not asked for, so it leaves other unsaved files alone.
+    if !s.quiet && !s.save_named() { return }
     if !s.quiet { s.panel = true; s.show_hits = false; s.term_at = .None; s.in_term = false }
     s.out.clear()
     s.diags.clear()
@@ -541,8 +547,8 @@ fn State.run(mut s: State, c: Cmd, host: u64, mut cmds: ui.Cmds<Msg>)
             cmds.focus(find_id())
         }
         .Check => { s.quiet = false; s.start("check", mut cmds) }
-        .Run => s.start("run", mut cmds)
-        .Test => s.start("test", mut cmds)
+        .Run => { s.quiet = false; s.start("run", mut cmds) }
+        .Test => { s.quiet = false; s.start("test", mut cmds) }
         .Stop => s.stop()
         .NextError => if !s.diags.is_empty() {
             let at = s.diag_at % s.diags.len()
@@ -650,6 +656,9 @@ fn State.act(mut s: State, host: u64, mut cmds: ui.Cmds<Msg>)
             }
         }
         .DropQuit => s.quit = true
+        .Recover => s.take_back = true
+        .Forget => s.forget_found()
+        .Later => s.found.clear()
         .Cancel => {}
     }
 }
@@ -875,7 +884,7 @@ pub fn on(mut s: State, move msg: Msg, host: u64, mut cmds: ui.Cmds<Msg>)
             s.pick = ((s.pick.to_i64() + d + n) % n).to_u64()
         }
         .Pick(at) => { if at is .Some(i) { s.pick = i }; s.act(host, mut cmds) }
-        .Dismiss => { s.ask = .None; if !s.in_term && s.active < s.tabs.len() { let i = s.active; s.tabs[i].more.clear() }; cmds.focus(s.home()) }
+        .Dismiss => { if s.ask is .Recover { s.found.clear() }; s.ask = .None; if !s.in_term && s.active < s.tabs.len() { let i = s.active; s.tabs[i].more.clear() }; cmds.focus(s.home()) }
         .FindText(q) => {
             s.find = move q
             if s.active < s.tabs.len() && !s.find.is_empty() { let _ = s.tabs[s.active].find(s.find, true, true, o); s.reveal() }
@@ -910,7 +919,8 @@ pub fn on(mut s: State, move msg: Msg, host: u64, mut cmds: ui.Cmds<Msg>)
         }
         .Poll(n) => s.poll(n, mut cmds)
         .Start => cmds.focus(code_id())
-        .Close => { s.run(.Quit, host, mut cmds) }
+        // Without a display nobody can answer the question about unsaved changes.
+        .Close => if s.dirty_count() > 0 && display_gone(host, s.title()) { s.lost = true } else { s.run(.Quit, host, mut cmds) }
     }
     if s.active < s.tabs.len() {
         let to = s.tabs[s.active].top + 700
@@ -918,6 +928,8 @@ pub fn on(mut s: State, move msg: Msg, host: u64, mut cmds: ui.Cmds<Msg>)
     }
     if s.side is .Some(k) { if k < s.tabs.len() { let to = s.tabs[k].top + s.side_top + 200; s.tabs[k].highlight(to) } }
     s.look_around()
+    // Questions from the start wait until nothing else is open.
+    if s.ask is .None && s.menu is .None && !s.choosing && !s.quit && !s.found.is_empty() && !s.take_back { s.show(.Recover); cmds.focus(ask_id()) }
 }
 
 /// Every Blood file under `dir`.

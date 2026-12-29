@@ -2,7 +2,7 @@
 namespace ichr
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, std.os.Libc, pty.PtySys, WinShell } {
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc, pty.PtySys, WinShell, std.sys.Threads.Live } {
         if std.sys.Env.arg(0) is .Some(a) && a == "--index" { return make_index() }
         if std.sys.Env.arg(0) is .Some(a) && a == "zeige" {
             let words: Vec<str> = []
@@ -18,6 +18,8 @@ pub fn main() -> u8 {
         }
         let s = State { root: "", known: Known {}, comp: Comp {}, cell: ui.terminal.CellMetrics.default_mono(), seen_files: Map.new() }
         begin(mut s)
+        s.find_backups()
+        let k = Keeper.new()
         let dir = self_dir()
         if read_small("$dir/data/std.txt") is .Some(t) { s.known.std = read_index(t) }
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -30,8 +32,7 @@ pub fn main() -> u8 {
         while r.next(
             mut s,
             { s, mut sh =>
-                let b = if s.active < s.tabs.len() { "${s.tabs[s.active].name} · ${base_name(s.root)}" } else { base_name(s.root) }
-                sh.window(WIN, "$b · Ichr", 1180.0, 760.0)
+                sh.window(WIN, s.title(), 1180.0, 760.0)
                 sh.on_close(.Close)
                 for t in s.terms { if !t.live.is_empty() { if t.live[0].wait_handle().as_raw_fd() is .Some(fd) { sh.fd(fd, .TermRead(t.id)) } } }
                 if s.term_ix() is .Some(i) { if s.terms[i].pane.next_tick_deadline_ns(s.now) is .Some(at) { sh.at("term", at, .TermTick) } }
@@ -39,10 +40,10 @@ pub fn main() -> u8 {
             { _id, s, mut v => draw(s, mut v) },
             { mut s, move m, mut c => on(mut s, move m, host, mut c) },
         ) {
-            if s.quit { break }
+            if s.quit || s.lost { break }
             host = r.window_handle(WIN)
             if !opened {
-                if host == 0 { std.sys.Stdio.eprintln("Kein Fenster möglich: Grafiktreiber und wgpu-native prüfen."); return 2u8 }
+                if host == 0 { std.sys.Stdio.eprintln("Kein Fenster möglich: Grafiktreiber und wgpu-native prüfen."); k.close(mut s); return 2u8 }
                 opened = true
                 let _ = r.send(mut s, WIN, .Start, { mut s, move m, mut c => on(mut s, move m, host, mut c) })
             }
@@ -54,10 +55,12 @@ pub fn main() -> u8 {
                 let ch = (size * 1.35).round()
                 let cell = ui.terminal.CellMetrics { cell_w: cw, cell_h: ch, ascent: size, descent: size * 0.25, pad_x: 8.0, pad_y: 6.0, scale_factor: info.scale }
                 if s.between(info.w, info.h, cell, host) { r.invalidate(WIN) }
+                if s.keep_up(mut k) { r.invalidate(WIN) }
                 r.set_idle_wait_ms(s.rest_ms())
             }
         }
         if !s.save_settings() { std.sys.Stdio.eprintln("Einstellungen ließen sich nicht speichern") }
+        k.close(mut s)
         s.shut_terms()
         s.shutdown()
         0u8

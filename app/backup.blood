@@ -1,0 +1,324 @@
+/// Backups of unsaved text, so that a crash or logging out does not lose it.
+///
+/// Every window has a folder of its own, `TIME-PID`, and holds a lock on the file `fenster` in it for as long
+/// as it runs. The system lets go of the lock when the window dies, so a process number used again cannot mislead.
+/// A backup exists exactly while its tab has unsaved changes, and nothing here writes to the project.
+namespace ichr
+
+/// One backup: the text, the file it belongs to ("" for none), and that file's state on disk.
+@derive(Eq) pub struct Kept {
+    path: str
+    text: str
+    /// When the backup was made, in nanoseconds since 1970.
+    at: i64 = 0
+    /// Last change of the file on disk, 0 when it was never saved.
+    stamp: i64 = 0
+    /// `print_of` the text on disk that the changes started from.
+    was: u64 = 0
+}
+
+/// A backup of an earlier window.
+pub struct Found { file: str, kept: Kept }
+
+const KEPT_HEAD: str = "ichr-sicherung 1 "
+const KEPT_END: str = ".sicherung"
+/// Unsaved text may have grown past what the editor opens.
+const KEPT_MAX: u64 = 400_000_000
+const LOCK_NAME: str = "fenster"
+const KEEP_AFTER: u64 = 2_000_000_000
+const KEEP_AGAIN: u64 = 10_000_000_000
+
+/// Tells two versions of a text apart.
+pub fn print_of(text: str) -> u64 { std.hash.xxh64(text, 0) }
+
+/// A backup as it is written: a line with a checksum and the length, a line about the file, then path and text.
+pub fn write_kept(k: Kept) -> str {
+    let body = "${k.at} ${k.stamp} ${k.was} ${k.path.len()}\n${k.path}${k.text}"
+    "$KEPT_HEAD${print_of(body)} ${body.len()}\n$body"
+}
+
+/// Reads a backup; `.None` when anything about it is damaged.
+pub fn read_kept(all: str) -> Option<Kept> {
+    if !all.starts_with(KEPT_HEAD) { return .None }
+    let .Some(a) = find_in(all, "\n", 0) else { return .None }
+    let about_all = all[KEPT_HEAD.len()..a].clone()
+    let head = about_all.split(" ")
+    let body = all[a + 1..all.len()]
+    if head.len() != 2 || head[0] != "${print_of(body)}" || head[1] != "${body.len()}" { return .None }
+    let .Some(b) = find_in(body, "\n", 0) else { return .None }
+    let about_file = body[0..b].clone()
+    let about = about_file.split(" ")
+    if about.len() != 4 { return .None }
+    try {
+        let cut = b + 1 + std.num.parse_u64(about[3])?
+        if cut > body.len() { return .None }
+        .Some(Kept { path: body[b + 1..cut].clone(), text: body[cut..body.len()].clone(), at: std.num.parse_i64(about[0])?, stamp: std.num.parse_i64(about[1])?, was: std.num.parse_u64(about[2])? })
+    } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// Time and process number in the name of a window's folder; `.None` for anything else.
+pub fn window_of(name: str) -> Option<(u64, u64)> {
+    let p = name.split("-")
+    if p.len() != 2 { return .None }
+    let (at, pid) = (std.num.parse_u64(p[0]) ?? 0, std.num.parse_u64(p[1]) ?? 0)
+    if at == 0 || pid == 0 { .None } else { .Some((at, pid)) }
+}
+
+/// Whether the window that made folder `dir` still runs.
+fn window_lives(dir: str, pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let fd = std.sys.Fs.open("$dir/$LOCK_NAME", .ReadWrite) catch { std.sys.IoError { .. } => return runs(pid) }
+    let held = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; false } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock || runs(pid) }
+    std.sys.Fs.close_quiet(move fd)
+    held
+}
+
+/// Backups under `base` whose windows are gone, and how many were damaged.
+/// Damaged ones are set aside under another name; folders with nothing left in them are removed.
+pub fn left_behind(base: str, now: u64) -> (Vec<Found>, u64) needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<Found> = []
+    let broken: u64 = 0
+    if base.is_empty() || !there(base) { return (out, broken) }
+    for w in try { std.sys.Fs.list(base)? } catch { std.sys.IoError { .. } => [] } {
+        let .Some((at, pid)) = window_of(w.name) else { continue }
+        let dir = "$base/${w.name}"
+        if !(w.kind is .Dir) || window_lives(dir, pid) { continue }
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        let empty = true
+        for e in entries {
+            if e.name.ends_with(".defekt") { empty = false }
+            if !e.name.ends_with(KEPT_END) { continue }
+            empty = false
+            let file = "$dir/${e.name}"
+            // What cannot be read now may be readable at the next start; only damaged text is set aside.
+            let text: Option<str> = try { .Some(text_of(file, KEPT_MAX)?) } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => Option.None }
+            let kept: Option<Kept> = if text is .Some(t) { read_kept(t) } else { .None }
+            if move kept is .Some(k) { out.push(Found { file, kept: move k }) }
+            else { broken += 1; let _ = try { std.sys.Fs.rename(file, "$file.defekt")?; true } catch { std.sys.IoError { .. } => false } }
+        }
+        // A window that is just starting has no lock for a moment.
+        if empty && now > at + 60_000_000_000 { let _ = clear_away(dir) }
+    }
+    (out, broken)
+}
+
+/// Names of the files in question, for the list.
+fn found_names(all: Vec<Found>) -> str {
+    let names: Vec<str> = []
+    for f in all { if names.len() < 3 { names.push(if f.kept.path.is_empty() { "ohne Namen" } else { base_name(f.kept.path) }) } }
+    let more = all.len() - names.len()
+    "${std.text.join(names, ", ")}${if more > 0 { " und $more weitere" } else { "" }}"
+}
+
+/// How old the newest backup is at time `now`, as ", zuletzt vor 5 Minuten"; "" when the clock was set back since.
+pub fn age_of(all: Vec<Found>, now: i64) -> str {
+    let at: i64 = 0
+    for f in all { at = std.num.max(at, f.kept.at) }
+    if at <= 0 || now < at { return "" }
+    let min = (now - at) / 60_000_000_000
+    if min < 1 { return ", zuletzt gerade eben" }
+    let (n, one, more) = if min < 60 { (min, "Minute", "Minuten") } else if min < 1_440 { (min / 60, "Stunde", "Stunden") } else { (min / 1_440, "Tag", "Tagen") }
+    ", zuletzt vor $n ${if n == 1 { one } else { more }}"
+}
+
+pub fn State.find_backups(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let base = backup_folder()
+    let now = std.sys.Clock.wall().ns
+    let (all, broken) = left_behind(base, std.num.max(now, 0).to_u64())
+    s.found_at = age_of(all, now)
+    s.found = move all
+    if broken > 0 { s.fail_note("$broken beschädigte Sicherung${if broken > 1 { "en" } else { "" }} liegt in $base und endet auf .defekt") }
+}
+
+/// Deletes the backups that the person does not want back.
+pub fn State.forget_found(mut s: State) needs { std.sys.Fs } {
+    let ok = true
+    for f in s.found { if !clear_away(f.file) { ok = false } }
+    s.found.clear()
+    if ok { s.note = "Sicherung gelöscht"; s.alarm = false } else { s.fail_note("Die Sicherung ließ sich nicht löschen") }
+}
+
+/// A tab with the text of backup `k`, unsaved. Undoing leads back to what is on disk.
+pub fn revive(k: Kept) -> Buffer needs { std.sys.Fs } {
+    if k.path.is_empty() {
+        let b = Buffer.new("", "")
+        let _ = b.replace(0, 0, k.text, .Block)
+        return b
+    }
+    let disk: Option<str> = try { .Some(text_of(k.path, FILE_MAX)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => Option.None }
+    let missing = disk is .None
+    let now = move disk ?? ""
+    let same = !missing && print_of(now) == k.was
+    let b = Buffer.new(k.path, move now)
+    b.stamp = stamp_of(k.path)
+    // Something else is on disk than what the changes started from, so saving has to ask.
+    b.clash = b.stamp != 0 && !same
+    let n = b.len()
+    let _ = b.replace(0, n, k.text, .Block)
+    b.crlf = k.text.contains("\r\n")
+    b.place(0, false)
+    b
+}
+
+/// Opens one backup as an unsaved tab; false when the file already holds the same text.
+fn State.bring_back(mut s: State, k: Kept) -> bool needs { std.sys.Fs } {
+    let b = revive(k)
+    if !b.dirty { return false }
+    let at = s.tabs.len()
+    for i in 0..s.tabs.len() { if !k.path.is_empty() && s.tabs[i].path == k.path { at = i } }
+    if at < s.tabs.len() && s.tabs[at].dirty {
+        // Two windows had changed the same file: the second text opens beside the first, without a path.
+        b = revive(Kept { path: "", text: k.text.clone() })
+        b.name = "${base_name(k.path)} (Sicherung)"
+        b.lang = lang_of(base_name(k.path))
+        at = s.tabs.len()
+    }
+    if at < s.tabs.len() {
+        b.base = s.tabs[at].base.clone()
+        s.tabs[at] = move b
+    } else { s.tabs.push(move b) }
+    s.active = at
+    true
+}
+
+/// Brings back what an earlier window left. Each file first moves into this window's folder, so that only one window gets it.
+fn State.recover(mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    let all = std.mem.take(mut s.found)
+    let n: u64 = 0
+    let taken = false
+    let clash = false
+    for f in all {
+        let id = s.keep_n + 1
+        let mine = !s.keep_dir.is_empty() && try { std.sys.Fs.rename(f.file, s.keep_file(id))?; true } catch { std.sys.IoError { .. } => false }
+        // Gone means that another window has taken it.
+        if !mine && !there(f.file) { taken = true; continue }
+        if mine { s.keep_n = id; s.kept.push(id) }
+        if !s.bring_back(f.kept) { if !mine { let _ = clear_away(f.file) }; continue }
+        let i = s.active
+        if mine { s.tabs[i].keep = id; if s.tabs[i].path == f.kept.path { s.tabs[i].keep_rev = .Some(s.tabs[i].doc.rev()) } }
+        if s.tabs[i].clash { clash = true }
+        s.git_base(i)
+        n += 1
+    }
+    s.note = if n == 0 && taken { "Ein anderes Fenster hat den Text schon geöffnet" } else if n == 0 { "Nichts wiederherzustellen, alles ist schon gespeichert" } else if clash { "Wiederhergestellt, aber noch nicht gespeichert. Eine Datei hat sich inzwischen geändert, beim Speichern fragt Ichr nach." } else { "Wiederhergestellt, aber noch nicht gespeichert" }
+    s.alarm = clash
+    s.settle()
+}
+
+fn State.keep_file(s: State, id: u64) -> str { "${s.keep_dir}/$id$KEPT_END" }
+
+/// Removes the backups of tabs that were saved, undone or closed.
+pub fn State.sweep(mut s: State) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < s.kept.len() {
+        let id = s.kept[i]
+        let used = false
+        for b in s.tabs { if b.keep == id && b.dirty { used = true } }
+        // What cannot be removed now is tried again.
+        if used || !clear_away(s.keep_file(id)) { i += 1; continue }
+        for b in mut s.tabs { if b.keep == id { b.keep = 0; b.keep_rev = .None } }
+        let _ = s.kept.remove(i) catch { std.NotFound { .. } => return }
+    }
+}
+
+/// Whether some unsaved text has no backup of its present state.
+fn State.behind(s: State) -> bool {
+    for b in s.tabs { if b.dirty && b.keep_rev != .Some(b.doc.rev()) { return true } }
+    false
+}
+
+/// Backups to write now, by file; their tabs count as backed up from here on.
+pub fn State.due(mut s: State, at: i64) -> Vec<(str, Kept)> {
+    let out: Vec<(str, Kept)> = []
+    for i in 0..s.tabs.len() {
+        let rev = s.tabs[i].doc.rev()
+        if !s.tabs[i].dirty || s.tabs[i].keep_rev == .Some(rev) { continue }
+        if s.tabs[i].keep == 0 { s.keep_n += 1; s.tabs[i].keep = s.keep_n; s.kept.push(s.keep_n) }
+        s.tabs[i].keep_rev = .Some(rev)
+        let b = s.tabs[i]
+        out.push((s.keep_file(b.keep), Kept { path: b.path.clone(), text: b.doc.to_str(), at, stamp: b.stamp, was: print_of(b.saved) }))
+    }
+    s.keep_from = 0
+    out
+}
+
+/// Writes backups; the files that failed.
+pub fn write_all_kept(all: Vec<(str, Kept)>) -> Vec<str> needs { std.sys.Fs } {
+    let bad: Vec<str> = []
+    for k in all { if !(try { std.sys.Fs.write_atomic(k.0, write_kept(k.1))?; true } catch { std.sys.IoError { .. } => false }) { bad.push(k.0.clone()) } }
+    bad
+}
+
+/// Takes note of what failed: says so once, and lets it be tried again later.
+pub fn State.keep_failed(mut s: State, bad: Vec<str>) {
+    for i in 0..s.tabs.len() { for f in bad { if s.tabs[i].keep != 0 && s.keep_file(s.tabs[i].keep) == f { s.tabs[i].keep_rev = .None } } }
+    s.keep_wait = s.now + KEEP_AGAIN
+    if s.keep_told { return }
+    s.keep_told = true
+    s.fail_note("Ungespeicherter Text lässt sich gerade nicht sichern. Bitte öfter speichern.")
+}
+
+/// What belongs to the running window only: the writing thread and the lock on its folder.
+pub linear struct Keeper {
+    job: Option<std.sys.Thread<Vec<str>>>
+    lock: Option<std.os.Fd>
+}
+
+pub fn Keeper.new() -> Keeper { Keeper { job: .None, lock: .None } }
+
+/// Makes this window's folder and locks it.
+fn Keeper.settle_in(mut k: Keeper, mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if k.lock is .Some(_) && is_folder(s.keep_dir) { return true }
+    let base = backup_folder()
+    if base.is_empty() || !own_folder(base) { return false }
+    let dir = "$base/${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
+    if !own_folder(dir) { return false }
+    let fd = std.sys.Fs.open("$dir/$LOCK_NAME", .ReadWriteCreate) catch { std.sys.IoError { .. } => { let _ = clear_away(dir); return false } }
+    // Some network drives know no locks; there the process number has to do.
+    let _ = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if std.mem.replace(mut k.lock, .Some(move fd)) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+    s.keep_dir = dir
+    // Backups in a folder that vanished are gone as well.
+    s.kept.clear()
+    for b in mut s.tabs { b.keep = 0; b.keep_rev = .None }
+    true
+}
+
+/// Keeps the backups in step with the tabs, between two messages. Writing happens on a thread, so typing never waits for the disk.
+pub fn State.keep_up(mut s: State, mut k: Keeper) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    if k.busy() { return false }
+    let news = false
+    if std.mem.replace(mut k.job, .None) is .Some(t) {
+        let bad = std.sys.Thread.join(move t)
+        if !bad.is_empty() { s.keep_failed(bad); news = true }
+    }
+    if s.take_back { s.take_back = false; let _ = k.settle_in(mut s); s.recover(); news = true }
+    s.sweep()
+    if !s.behind() { s.keep_from = 0; return news }
+    if s.keep_from == 0 { s.keep_from = s.now }
+    if s.now < s.keep_from + KEEP_AFTER || s.now < s.keep_wait { return news }
+    if !k.settle_in(mut s) { s.keep_failed([]); return true }
+    match std.sys.Thread.spawn(s.due(std.sys.Clock.wall().ns), { move all => write_all_kept(all) }) {
+        .Ok(t) => { let none = std.mem.replace(mut k.job, .Some(move t)); if move none is .Some(old) { let _ = std.sys.Thread.join(move old) } }
+        // Without a thread the text is written right here.
+        .Err(e) => { let bad = write_all_kept(e.arg); if !bad.is_empty() { s.keep_failed(bad); news = true } }
+    }
+    news
+}
+
+fn Keeper.busy(k: Keeper) -> bool { if k.job is .Some(t) { !std.sys.Thread.is_finished(t) } else { false } }
+
+/// Ends the keeping. Nothing is left behind when the person has quit; text that nobody was asked about stays.
+pub fn Keeper.close(move k: Keeper, mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let Keeper { job, lock } = move k
+    if move job is .Some(t) { let bad = std.sys.Thread.join(move t); if !bad.is_empty() { s.keep_failed(bad) } }
+    let rest = Keeper { job: .None, lock: move lock }
+    if !s.quit {
+        s.sweep()
+        if s.behind() && rest.settle_in(mut s) { let _ = write_all_kept(s.due(std.sys.Clock.wall().ns)) }
+    }
+    let Keeper { job, lock } = move rest
+    if move job is .Some(t) { let _ = std.sys.Thread.join(move t) }
+    if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    // Windows removes the folder only after the lock is gone.
+    if !s.keep_dir.is_empty() && (s.quit || s.kept.is_empty()) { let _ = clear_away(s.keep_dir) }
+}

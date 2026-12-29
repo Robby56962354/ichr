@@ -18,7 +18,7 @@
 | `Strg+B`, `F2` | Dateibaum, umbenennen |
 | `F5`, `F6`, `F7`, `F8` | starten, testen, prüfen, nächster Fehler |
 
-Zum Starten, Testen und Prüfen muss [Blood](https://github.com/anomalyco/blood) installiert sein. Ichr speichert vorher alle geänderten Dateien. Beim Speichern prüft Ichr das Projekt im Hintergrund und schreibt Fehler hinter die Zeile.
+Zum Starten, Testen und Prüfen muss [Blood](https://github.com/anomalyco/blood) installiert sein. Vor `F5`, `F6` und `F7` speichert Ichr alle geänderten Dateien. Speicherst du selbst, prüft Ichr das Projekt im Hintergrund, lässt andere ungespeicherte Dateien in Ruhe und schreibt Fehler hinter die Zeile.
 
 ## Vorschläge
 
@@ -42,6 +42,16 @@ Mein Agent = befehl --option "Text mit Leerzeichen"
 * Mit `ichr zeige DATEI:VON-BIS "Hinweis"` kann ein Agent dir eine Stelle zeigen. `{hinweis}` in deinem Befehl erklärt ihm, wie das geht.
 * Hast du ungespeicherte Änderungen, bleibt dein Text stehen. Beim Speichern fragt Ichr, welche Fassung gilt.
 * Ein externer Agent kann Inhalte an seinen Anbieter senden, sobald du ihn startest.
+
+## Ungespeicherter Text
+
+Ichr sichert ungespeicherten Text wenige Sekunden nach der Änderung, auch in Tabs ohne Dateinamen. Stürzt Ichr ab oder meldest du dich ab, fragt es beim nächsten Start:
+
+* **Wiederherstellen** öffnet den Text als ungespeicherten Tab. Deine Datei ändert sich erst, wenn du speicherst. Hat sie inzwischen ein anderes Programm geändert, fragt Ichr vorher nach.
+* **Verwerfen** löscht die Sicherung.
+* **Später** lässt sie liegen und fragt beim nächsten Start noch einmal.
+
+Die Sicherungen liegen in `~/.local/state/ichr/sicherung` oder in `$XDG_STATE_HOME/ichr/sicherung`, unter Windows in `%LOCALAPPDATA%\Ichr\Sicherung`. Unter Linux kann nur dein Benutzer den Ordner lesen. Ichr löscht eine Sicherung, sobald du speicherst, den Tab ohne zu speichern schließt oder Ichr beendest. Der Text darin ist nicht verschlüsselt. Beschädigte Sicherungen bekommen die Endung `.defekt` und bleiben liegen.
 
 ## Einstellungen
 
