@@ -443,6 +443,21 @@ pub fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
     try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
 }
 
+/// Whether nothing is left at `path`; a file that only cannot be asked about right now is not gone.
+fn vanished(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?; false } catch { std.sys.IoError { kind, .. } => kind is .NotFound | .NotDir }
+}
+
+const GONE_END: str = " außerhalb von Ichr gelöscht"
+
+/// Says which open files were deleted; takes the message back once they are there again.
+fn State.tell_gone(mut s: State) {
+    let names: Vec<str> = []
+    for b in s.tabs { if b.gone { names.push(b.name.clone()) } }
+    if names.is_empty() { if s.note.ends_with(GONE_END) { s.note = ""; s.alarm = false }; return }
+    s.fail_note("${std.text.join(names, ", ")} ${if names.len() == 1 { "wurde" } else { "wurden" }}$GONE_END")
+}
+
 /// Notices files that another program changed: reloads open ones and, while a program in the terminal works, opens what it changed.
 pub fn State.disk_look(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let news = false
@@ -452,6 +467,7 @@ pub fn State.disk_look(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs, st
         if s.tabs[i].path.is_empty() { continue }
         let path = s.tabs[i].path.clone()
         let t = stamp_of(path)
+        if s.tabs[i].watch(t == 0 && vanished(path), s.now) { s.tell_gone(); news = true }
         if t == 0 || t == s.tabs[i].stamp { continue }
         let text = try { text_of(path, FILE_MAX)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
         s.tabs[i].stamp = t

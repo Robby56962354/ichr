@@ -151,9 +151,12 @@ pub fn revive(k: Kept) -> Buffer needs { std.sys.Fs } {
     let b = Buffer.new(k.path, move now)
     b.stamp = stamp_of(k.path)
     // Something else is on disk than what the changes started from, so saving has to ask.
-    b.clash = b.stamp != 0 && !same
+    b.clash = !same && !vanished(k.path)
+    // It was on disk once and is not any more: saving has to ask before it is made anew.
+    if b.stamp == 0 && k.stamp != 0 && vanished(k.path) { b.stamp = k.stamp; b.gone = true }
     let n = b.len()
     let _ = b.replace(0, n, k.text, .Block)
+    b.refresh_dirty()
     b.crlf = k.text.contains("\r\n")
     b.place(0, false)
     b

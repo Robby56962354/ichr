@@ -53,6 +53,10 @@ Ichr backs up unsaved text a few seconds after a change, also in tabs without a 
 
 The backups are in `~/.local/state/ichr/sicherung` or in `$XDG_STATE_HOME/ichr/sicherung`, on Windows in `%LOCALAPPDATA%\Ichr\Sicherung`. On Linux only your user can read the folder. Ichr deletes a backup as soon as you save, close the tab without saving, or quit Ichr. The text in it is not encrypted. Damaged backups get the ending `.defekt` and stay there.
 
+## Deleted files
+
+If another program deletes or moves an open file, Ichr says so at the bottom. The text stays open and counts as unsaved. `Ctrl+S` asks before it creates the file again.
+
 ## Trust
 
 The Git settings of a project can start programs. So when you open a new folder with Git or a Blood package, Ichr asks **Vertraust du diesem Ordner?** (do you trust this folder?)

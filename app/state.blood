@@ -142,12 +142,12 @@ pub fn menu_rows(i: u64) -> Vec<Row> {
 pub struct Menu { which: u64, at: Option<u64> = .None, x: f32 = 0.0, y: f32 = 0.0 }
 
 /// What a palette row does when picked.
-pub enum Act { Cmd(Cmd), Open(str), Folder(str), SaveTo(str), Goto(u64), SaveClose, DropClose, SaveQuit, DropQuit, Cancel, At { path: str, line: u64 }, Create(str), CreateDir(str), RenameTo(str), CopyTo(str), TrashIt, Search(str), Agent { line: str, name: str, fresh: bool }, TakeMine, TakeTheirs, Recover, Forget, Later, Trust(Trust) }
+pub enum Act { Cmd(Cmd), Open(str), Folder(str), SaveTo(str), Goto(u64), SaveClose, DropClose, SaveQuit, DropQuit, Cancel, At { path: str, line: u64 }, Create(str), CreateDir(str), RenameTo(str), CopyTo(str), TrashIt, Search(str), Agent { line: str, name: str, fresh: bool }, TakeMine, TakeTheirs, Recover, Forget, Later, Trust(Trust), Recreate }
 
 pub struct Item { label: str, hint: str = "", act: Act }
 
 @derive(Copy, Eq)
-pub enum Ask { None, Commands, Files, OpenFile, Goto, SaveAs, Folder, Close, Quit, Symbols, NewFile, NewFolder, Rename, CopyFile, Trash, Project, About, Agents, Clash, Recover, Trust }
+pub enum Ask { None, Commands, Files, OpenFile, Goto, SaveAs, Folder, Close, Quit, Symbols, NewFile, NewFolder, Rename, CopyFile, Trash, Project, About, Agents, Clash, Recover, Trust, Gone }
 
 pub struct Node { path: str, name: str, depth: u64, dir: bool, open: bool = false }
 

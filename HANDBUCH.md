@@ -53,6 +53,10 @@ Ichr sichert ungespeicherten Text wenige Sekunden nach der Änderung, auch in Ta
 
 Die Sicherungen liegen in `~/.local/state/ichr/sicherung` oder in `$XDG_STATE_HOME/ichr/sicherung`, unter Windows in `%LOCALAPPDATA%\Ichr\Sicherung`. Unter Linux kann nur dein Benutzer den Ordner lesen. Ichr löscht eine Sicherung, sobald du speicherst, den Tab ohne zu speichern schließt oder Ichr beendest. Der Text darin ist nicht verschlüsselt. Beschädigte Sicherungen bekommen die Endung `.defekt` und bleiben liegen.
 
+## Gelöschte Dateien
+
+Löscht oder verschiebt ein anderes Programm eine offene Datei, meldet Ichr das unten. Der Text bleibt offen und gilt als ungespeichert. `Strg+S` legt die Datei erst nach Rückfrage neu an.
+
 ## Vertrauen
 
 Die Git Einstellungen eines Projekts können Programme starten. Öffnest du einen neuen Ordner mit Git oder einem Blood Paket, fragt Ichr deshalb: **Vertraust du diesem Ordner?**

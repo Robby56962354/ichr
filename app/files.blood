@@ -163,6 +163,8 @@ fn State.binned(mut s: State, from: str, name: str) needs { std.sys.Env, std.sys
         // A tab with unsaved changes stays open, so nothing typed is lost.
         if !s.tabs[i].dirty && (s.tabs[i].path == from || s.tabs[i].path.starts_with("$from/")) { s.drop_tab(i) }
     }
+    // For the tabs that stay it is as if they had never been saved, so nothing reports the file as deleted.
+    for b in mut s.tabs { if b.path == from || b.path.starts_with("$from/") { b.stamp = 0; b.gone = false; b.missed = 0 } }
     s.picked = ""
     s.reload()
     s.git_files()

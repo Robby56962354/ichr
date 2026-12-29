@@ -41,6 +41,10 @@ pub struct Buffer {
     stamp: i64 = 0
     /// Another program changed the file while this text has unsaved changes.
     clash: bool = false
+    /// The file vanished without Ichr doing it; the text counts as unsaved until it is written again.
+    gone: bool = false
+    /// When the file was first missing, 0 while it is there.
+    missed: u64 = 0
     /// Number of this text's backup, 0 when it has none, and the revision that it holds.
     keep: u64 = 0
     keep_rev: Option<u64> = .None
@@ -183,11 +187,28 @@ pub fn Buffer.place(mut b: Buffer, at: u64, extend: bool) {
     b.joinable = false
 }
 
-fn Buffer.refresh_dirty(mut b: Buffer) { b.dirty = b.doc.len() != b.saved.len() || b.doc.text() != b.saved }
+fn Buffer.refresh_dirty(mut b: Buffer) { b.dirty = b.gone || b.doc.len() != b.saved.len() || b.doc.text() != b.saved }
+
+/// Programs that save by replacing a file leave it missing for a moment, so it takes two looks this far apart, in nanoseconds.
+const MISS_GAP: u64 = 200_000_000
+
+/// Takes note of whether the file is missing at time `now`; true when that changes whether it counts as deleted.
+/// A file that was never on disk cannot be deleted.
+pub fn Buffer.watch(mut b: Buffer, missing: bool, now: u64) -> bool {
+    let was = b.gone
+    if !missing || b.stamp == 0 { b.gone = false; b.missed = 0 }
+    else if b.missed == 0 { b.missed = std.num.max(now, 1) }
+    else if now >= b.missed + MISS_GAP { b.gone = true }
+    if b.gone == was { return false }
+    b.refresh_dirty()
+    true
+}
 
 pub fn Buffer.mark_saved(mut b: Buffer) {
     b.saved = b.doc.to_str()
     b.dirty = false
+    b.gone = false
+    b.missed = 0
     b.joinable = false
 }
 

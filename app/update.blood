@@ -196,6 +196,7 @@ fn State.save(mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     if path.is_empty() { s.show(.SaveAs); return false }
     let _ = s.disk_look()
     if s.tabs[s.active].clash { s.show(.Clash); return false }
+    if s.tabs[s.active].stamp != 0 && vanished(path) { s.show(.Gone); return false }
     s.save_to(path)
 }
 
@@ -208,6 +209,7 @@ fn State.save_named(mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } 
             s.active = i
             let path = s.tabs[i].path.clone()
             if s.tabs[i].clash { ok = false; s.fail_note("${s.tabs[i].name} hat ein anderes Programm geändert. Bitte einzeln speichern."); continue }
+            if s.tabs[i].stamp != 0 && vanished(path) { ok = false; s.fail_note("${s.tabs[i].name} gibt es nicht mehr. Bitte einzeln speichern."); continue }
             if !s.save_to(path) { ok = false }
         }
     }
@@ -344,6 +346,10 @@ fn State.refill(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
             items.push(Item { label: "Ja, merken", hint: "Git und Prüfen dürfen starten", act: .Trust(.Always) })
             items.push(Item { label: "Nur dieses Mal", hint: "bis Ichr endet", act: .Trust(.Once) })
             items.push(Item { label: "Nein", hint: "nur lesen und bearbeiten", act: .Trust(.Never) })
+        }
+        .Gone => {
+            items.push(Item { label: "Neu anlegen und speichern", act: .Recreate })
+            items.push(Item { label: "Abbrechen", act: .Cancel })
         }
         .Quit => {
             items.push(Item { label: "Alles speichern und beenden", act: .SaveQuit })
@@ -671,6 +677,15 @@ fn State.act(mut s: State, host: u64, mut cmds: ui.Cmds<Msg>)
         .Forget => s.forget_found()
         .Later => s.found.clear()
         .Trust(how) => s.decide(how)
+        .Recreate => {
+            let next = s.then
+            s.then = .None
+            let p = s.tabs[s.active].path.clone()
+            // The file may be back by now, and then it must not be overwritten unseen.
+            let ok = if vanished(p) { s.save_to(p) } else { s.save() }
+            if ok && next is .Some(c) { s.run(c, host, mut cmds) }
+            if !(s.ask is .None) { cmds.focus(ask_id()) }
+        }
         .Cancel => {}
     }
 }

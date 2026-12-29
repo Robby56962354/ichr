@@ -1,0 +1,76 @@
+namespace ichr
+
+const SEC: u64 = 1_000_000_000
+
+test "a file counts as deleted only when it is missing twice" {
+    let b = Buffer.new("/p/a", "text")
+    b.stamp = 5
+    assert !b.watch(false, SEC) && !b.watch(true, 2 * SEC) && !b.gone && !b.dirty
+    // Replaced by another program: back before the second look.
+    assert !b.watch(false, 3 * SEC) && !b.watch(true, 4 * SEC)
+    // Two looks in a row without time between them count as one.
+    assert !b.watch(true, 4 * SEC) && !b.gone
+    assert b.watch(true, 5 * SEC) && b.gone && b.dirty
+    // Said once, and unsaved whatever happens to the text.
+    assert !b.watch(true, 6 * SEC)
+    b.type_text("x")
+    assert b.undo() && b.dirty
+    assert b.watch(false, 7 * SEC) && !b.gone && !b.dirty
+}
+
+test "a file that was never saved is not reported" {
+    let b = Buffer.new("/p/neu.blood", "")
+    for i in 1..5 { assert !b.watch(true, i * SEC) }
+    assert !b.gone && !b.dirty
+}
+
+test "deleting, coming back and moving within the editor" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ichr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp).clone()
+        for n in ["a.txt", "b.txt", "c.txt"] { std.sys.Fs.write_atomic("$d/$n", "alt")? }
+        let s = bare()
+        s.root = d.clone()
+        for n in ["a.txt", "b.txt", "c.txt"] { assert s.open_file("$d/$n") }
+        s.now = SEC
+        assert !s.disk_look()
+        std.sys.Fs.remove("$d/a.txt")?
+        s.now = 2 * SEC
+        assert !s.disk_look() && s.note.is_empty()
+        s.now = 3 * SEC
+        assert s.disk_look() && s.note == "a.txt wurde außerhalb von Ichr gelöscht" && s.alarm
+        assert s.tabs[0].dirty && s.tabs[0].doc.to_str() == "alt" && !there("$d/a.txt")
+        s.now = 4 * SEC
+        s.note = ""
+        assert !s.disk_look() && s.note.is_empty()
+        // Saving everything at once does not make it anew without a question.
+        assert !s.save_named() && !there("$d/a.txt")
+        s.tell_gone()
+        std.sys.Fs.write_atomic("$d/a.txt", "alt")?
+        s.now = 5 * SEC
+        assert s.disk_look() && s.note.is_empty() && !s.alarm && !s.tabs[0].dirty
+        // Renamed in the editor.
+        s.picked = "$d/b.txt"
+        s.move_to("$d/neu.txt")
+        for i in 6..9 { s.now = i * SEC; assert !s.disk_look() }
+        // In the trash, with unsaved text that stays open.
+        s.tabs[2].type_text("x")
+        std.sys.Fs.remove("$d/c.txt")?
+        s.binned("$d/c.txt", "c.txt")
+        for i in 9..12 { s.now = i * SEC; assert !s.disk_look() }
+        assert s.tabs.len() == 3 && s.tabs[2].dirty && !s.tabs[2].gone
+    }
+}
+
+test "a revived text whose file is gone asks before making it anew" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ichr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = std.r#test.TempDir.path(tmp).clone()
+        let b = revive(Kept { path: "$d/weg.txt", text: "da", stamp: 9, was: print_of("alt") })
+        assert b.gone && b.dirty && b.stamp == 9 && !b.clash
+        let fresh = revive(Kept { path: "$d/neu.txt", text: "da", was: print_of("") })
+        assert !fresh.gone && fresh.dirty && fresh.stamp == 0 && !fresh.clash
+    }
+}
