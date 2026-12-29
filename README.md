@@ -2,9 +2,9 @@
 
 <h1 align="center">Ichr</h1>
 <p align="center"><b>Deutsch</b> &nbsp;·&nbsp; <a href="README.en.md">English</a></p>
-<p align="center">Der kleine Editor für <a href="https://github.com/anomalyco/blood">Blood</a>. Selbst in Blood geschrieben.</p>
+<p align="center">Der kleine Editor für <a href="https://github.com/anomalyco/blood">Blood</a>, für Windows und Linux. Selbst in Blood geschrieben.</p>
 
-<p align="center"><a href="https://github.com/Robby56962354/ichr/releases/latest"><img src="https://img.shields.io/badge/Windows-Herunterladen-d70d3a?style=for-the-badge&labelColor=0d0d0d" alt="Für Windows herunterladen"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/Lizenz-MIT-d70d3a?style=for-the-badge&labelColor=0d0d0d" alt="Lizenz MIT"></a></p>
+<p align="center"><a href="https://github.com/Robby56962354/ichr/releases/latest"><img src="https://img.shields.io/badge/Windows-Herunterladen-d70d3a?style=for-the-badge&labelColor=0d0d0d" alt="Für Windows herunterladen"></a> <a href="https://github.com/Robby56962354/ichr/releases/latest"><img src="https://img.shields.io/badge/Linux-Herunterladen-d70d3a?style=for-the-badge&labelColor=0d0d0d" alt="Für Linux herunterladen"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/Lizenz-MIT-d70d3a?style=for-the-badge&labelColor=0d0d0d" alt="Lizenz MIT"></a></p>
 
 <p align="center"><img src="bilder/schreiben.gif" alt="Ichr beim Schreiben"></p>
 
@@ -15,12 +15,14 @@
 * **Vier Stile**, dazu eigene Farben als einfache Textdatei
 * **Suche** im ganzen Projekt und mehrere Cursor
 * **Platz für deinen Agenten**, du trägst nur deinen Befehl ein
-* **Kein Electron**, der Download ist rund 5 MB groß
+* **Kein Electron**, der Download ist unter 10 MB groß
 
 ## Installieren
 
+### Windows
+
 <details open>
-<summary><b>Windows mit der Maus</b></summary>
+<summary><b>Mit der Maus</b></summary>
 <br>
 
 <p align="center"><img src="bilder/explorer.gif" alt="Installation mit dem Explorer"></p>
@@ -33,7 +35,7 @@
 </details>
 
 <details>
-<summary><b>Windows mit der PowerShell</b></summary>
+<summary><b>Mit der PowerShell</b></summary>
 <br>
 
 <p align="center"><img src="bilder/powershell.gif" alt="Installation mit der PowerShell"></p>
@@ -56,21 +58,65 @@ Expand-Archive ichr-0.4.1-windows-x64.zip $env:LOCALAPPDATA\Programs
 
 </details>
 
-<details>
-<summary><b>Linux</b></summary>
+> [!NOTE]
+> **Windows sagt, die App ist unbekannt?** Das kann passieren, denn Ichr ist neu und nicht signiert. Über **Weitere Informationen** und **Trotzdem ausführen** geht es weiter. Bei Bedenken kannst du die ZIP gerne vorher auf [VirusTotal](https://www.virustotal.com) testen.
+
+### Linux
+
+<details open>
+<summary><b>Mit dem fertigen Paket</b></summary>
 <br>
 
+<p align="center"><img src="bilder/linux.gif" alt="Installation unter Linux"></p>
+
 ```sh
+cd ~/Downloads
+curl -fLO https://github.com/Robby56962354/ichr/releases/download/v0.4.1/ichr-0.4.1-linux-x64.tar.gz
+sha256sum ichr-0.4.1-linux-x64.tar.gz
+tar -xzf ichr-0.4.1-linux-x64.tar.gz
+cd ichr-0.4.1-linux-x64
+./installieren.sh
+```
+
+| Zeile | Was sie macht |
+|:--|:--|
+| `cd` | wechselt in den Ordner Downloads und später in den entpackten Ordner |
+| `curl` | lädt das Paket von GitHub |
+| `sha256sum` | zeigt die Prüfsumme. Sie muss zu der in `SHA256SUMS.txt` beim Download passen |
+| `tar` | entpackt das Paket |
+| `./installieren.sh` | richtet Ichr nur für dich ein, ganz ohne `sudo` |
+
+Danach findest du Ichr im Startmenü. Im Terminal öffnet `ichr ORDNER` deinen Ordner. Kennt dein Terminal den Befehl nicht, nimm `~/.local/bin/ichr ORDNER`.
+
+Das Paket läuft auf 64 Bit Rechnern mit Ubuntu ab 24.04, Debian ab 13, Fedora ab 39 und Arch. Du brauchst einen Vulkan Treiber. Fehlt etwas, sagt dir das Skript, was es ist, und in `LIESMICH.txt` stehen die passenden Pakete.
+
+Wieder loswerden geht mit `./installieren.sh --entfernen`. Deine Einstellungen bleiben dabei erhalten.
+
+</details>
+
+<details>
+<summary><b>Selbst bauen</b></summary>
+<br>
+
+Dafür brauchst du zuerst Blood. Die Schritte und Pakete für Ubuntu und Arch stehen in [BAUEN.md](BAUEN.md). Danach reicht das:
+
+```sh
+git clone https://github.com/Robby56962354/ichr
+cd ichr
 ./build.sh
 ./ichr ORDNER
 ```
 
-Unter Arch geht auch `cd arch && makepkg -si`. Welche Pakete du zum Bauen brauchst, steht in [BAUEN.md](BAUEN.md).
+| Zeile | Was sie macht |
+|:--|:--|
+| `git clone` | holt den Quellcode von GitHub |
+| `cd` | wechselt in den Ordner |
+| `./build.sh` | baut Ichr |
+| `./ichr` | öffnet deinen Ordner im Editor |
+
+Unter Arch baut und installiert `cd arch && makepkg -si` alles in einem Schritt, mit Eintrag im Startmenü.
 
 </details>
-
-> [!NOTE]
-> **Windows sagt, die App ist unbekannt?** Das kann passieren, denn Ichr ist neu und nicht signiert. Über **Weitere Informationen** und **Trotzdem ausführen** geht es weiter. Bei Bedenken kannst du die ZIP gerne vorher auf [VirusTotal](https://www.virustotal.com) testen.
 
 ## Terminal und Editor reden miteinander
 

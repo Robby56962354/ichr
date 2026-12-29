@@ -2,9 +2,9 @@
 
 <h1 align="center">Ichr</h1>
 <p align="center"><a href="README.md">Deutsch</a> &nbsp;·&nbsp; <b>English</b></p>
-<p align="center">The little editor for <a href="https://github.com/anomalyco/blood">Blood</a>. Written in Blood itself.</p>
+<p align="center">The little editor for <a href="https://github.com/anomalyco/blood">Blood</a>, for Windows and Linux. Written in Blood itself.</p>
 
-<p align="center"><a href="https://github.com/Robby56962354/ichr/releases/latest"><img src="https://img.shields.io/badge/Windows-Download-d70d3a?style=for-the-badge&labelColor=0d0d0d" alt="Download for Windows"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-d70d3a?style=for-the-badge&labelColor=0d0d0d" alt="MIT license"></a></p>
+<p align="center"><a href="https://github.com/Robby56962354/ichr/releases/latest"><img src="https://img.shields.io/badge/Windows-Download-d70d3a?style=for-the-badge&labelColor=0d0d0d" alt="Download for Windows"></a> <a href="https://github.com/Robby56962354/ichr/releases/latest"><img src="https://img.shields.io/badge/Linux-Download-d70d3a?style=for-the-badge&labelColor=0d0d0d" alt="Download for Linux"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-d70d3a?style=for-the-badge&labelColor=0d0d0d" alt="MIT license"></a></p>
 
 <p align="center"><img src="bilder/schreiben.gif" alt="Writing code in Ichr"></p>
 
@@ -15,14 +15,16 @@
 * **Four styles**, plus your own colours in a plain text file
 * **Search** across the whole project and multiple cursors
 * **Room for your agent**, you just enter your own command
-* **No Electron**, the download is about 5 MB
+* **No Electron**, the download is under 10 MB
 
 The menus are in German for now. The pictures here come from a German Windows as well, but the steps are the same.
 
 ## Install
 
+### Windows
+
 <details open>
-<summary><b>Windows with the mouse</b></summary>
+<summary><b>With the mouse</b></summary>
 <br>
 
 <p align="center"><img src="bilder/explorer.gif" alt="Installing with File Explorer"></p>
@@ -35,7 +37,7 @@ The menus are in German for now. The pictures here come from a German Windows as
 </details>
 
 <details>
-<summary><b>Windows with PowerShell</b></summary>
+<summary><b>With PowerShell</b></summary>
 <br>
 
 <p align="center"><img src="bilder/powershell.gif" alt="Installing with PowerShell"></p>
@@ -58,21 +60,65 @@ Expand-Archive ichr-0.4.1-windows-x64.zip $env:LOCALAPPDATA\Programs
 
 </details>
 
-<details>
-<summary><b>Linux</b></summary>
+> [!NOTE]
+> **Windows says the app is unknown?** That can happen, because Ichr is new and not signed. **More info** and then **Run anyway** will take you further. If you have doubts, feel free to test the ZIP on [VirusTotal](https://www.virustotal.com) first.
+
+### Linux
+
+<details open>
+<summary><b>With the ready package</b></summary>
 <br>
 
+<p align="center"><img src="bilder/linux.gif" alt="Installing on Linux"></p>
+
 ```sh
+cd ~/Downloads
+curl -fLO https://github.com/Robby56962354/ichr/releases/download/v0.4.1/ichr-0.4.1-linux-x64.tar.gz
+sha256sum ichr-0.4.1-linux-x64.tar.gz
+tar -xzf ichr-0.4.1-linux-x64.tar.gz
+cd ichr-0.4.1-linux-x64
+./installieren.sh
+```
+
+| Line | What it does |
+|:--|:--|
+| `cd` | goes to your Downloads folder and later into the unpacked folder |
+| `curl` | downloads the package from GitHub |
+| `sha256sum` | shows the checksum. It has to match the one in `SHA256SUMS.txt` next to the download |
+| `tar` | unpacks the package |
+| `./installieren.sh` | installs Ichr just for you, without `sudo` |
+
+You will then find Ichr in your start menu. In the terminal, `ichr FOLDER` opens your folder. If your terminal does not know the command, use `~/.local/bin/ichr FOLDER`.
+
+The package runs on 64 bit computers with Ubuntu 24.04, Debian 13, Fedora 39 or later, and on Arch. You need a Vulkan driver. If something is missing, the script tells you what it is, and `LIESMICH.txt` lists the packages.
+
+To remove it, run `./installieren.sh --entfernen`. Your settings stay where they are.
+
+</details>
+
+<details>
+<summary><b>Build it yourself</b></summary>
+<br>
+
+You need Blood first. The steps and packages for Ubuntu and Arch are in [BAUEN.en.md](BAUEN.en.md). After that, this is enough:
+
+```sh
+git clone https://github.com/Robby56962354/ichr
+cd ichr
 ./build.sh
 ./ichr FOLDER
 ```
 
-On Arch, `cd arch && makepkg -si` works too. [BAUEN.en.md](BAUEN.en.md) lists the packages you need for building.
+| Line | What it does |
+|:--|:--|
+| `git clone` | gets the source code from GitHub |
+| `cd` | goes into the folder |
+| `./build.sh` | builds Ichr |
+| `./ichr` | opens your folder in the editor |
+
+On Arch, `cd arch && makepkg -si` builds and installs everything in one step, with an entry in the start menu.
 
 </details>
-
-> [!NOTE]
-> **Windows says the app is unknown?** That can happen, because Ichr is new and not signed. **More info** and then **Run anyway** will take you further. If you have doubts, feel free to test the ZIP on [VirusTotal](https://www.virustotal.com) first.
 
 ## Terminal and editor talk to each other
 

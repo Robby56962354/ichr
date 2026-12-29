@@ -27,6 +27,14 @@ Unter Arch kannst du nach Schritt 1 auch `cd arch && makepkg -si` nehmen. Danach
 
 Auf dem Mac ab macOS 15 mit Apple Silicon reichen Blood und die Xcode Command Line Tools ab 16.3.
 
+## Linux Paket
+
+```sh
+./build-linux.sh
+```
+
+Danach liegt `ichr-VERSION-linux-x64.tar.gz` in `dist`, zusammen mit `SHA256SUMS.txt`. Es braucht dasselbe wie `./build.sh`.
+
 ## Windows Paket
 
 Das Paket für Windows wird unter Linux gebaut.
@@ -44,10 +52,11 @@ Danach liegen `ichr-VERSION-windows-x64.zip` und `SHA256SUMS.txt` in `dist`. Das
 
 ## Was getestet ist
 
-* Ubuntu 24.04 mit X11 und Wayland
+* Ubuntu 24.04 mit X11 und Wayland, auch mit dem fertigen Paket
+* Arch mit Hyprland, mit dem fertigen Paket
 * Windows 11 in einer virtuellen Maschine, dort ohne installiertes Blood
 
-Arch mit Hyprland, macOS und arm64 sind noch nicht getestet. Wenn du es dort ausprobierst, freue ich mich über ein [Issue](https://github.com/Robby56962354/ichr/issues).
+`makepkg` unter Arch, macOS und arm64 sind noch nicht getestet. Wenn du es dort ausprobierst, freue ich mich über ein [Issue](https://github.com/Robby56962354/ichr/issues).
 
 ## Aufbau
 
