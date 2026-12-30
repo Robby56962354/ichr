@@ -1,7 +1,7 @@
 /// Ichr: a small editor for the Blood language.
 Package {
     name: "ichr"
-    version: "0.4.1"
+    version: "0.4.2"
     entry: "ichr.main"
     ffi: Ffi { symbols: ["SHFileOperationW", "GetProcessHeap", "HeapAlloc", "HeapFree", "lstrcpynW"] }
     deps: [

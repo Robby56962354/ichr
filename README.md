@@ -27,7 +27,7 @@
 
 <p align="center"><img src="bilder/explorer.gif" alt="Installation mit dem Explorer"></p>
 
-1. Lade `ichr-0.4.1-windows-x64.zip` von der [Downloadseite](https://github.com/Robby56962354/ichr/releases/latest).
+1. Lade `ichr-0.4.2-windows-x64.zip` von der [Downloadseite](https://github.com/Robby56962354/ichr/releases/latest).
 2. Klick die Datei mit der rechten Maustaste an und wähle **Alle extrahieren**.
 3. Öffne den Ordner `Ichr` und starte `ichr` mit dem Tropfen als Symbol.
 4. Such dir einen Stil aus. Das war es.
@@ -42,9 +42,9 @@
 
 ```powershell
 cd ~\Downloads
-Invoke-WebRequest https://github.com/Robby56962354/ichr/releases/download/v0.4.1/ichr-0.4.1-windows-x64.zip -OutFile ichr-0.4.1-windows-x64.zip
-Get-FileHash ichr-0.4.1-windows-x64.zip | Format-List Hash
-Expand-Archive ichr-0.4.1-windows-x64.zip $env:LOCALAPPDATA\Programs
+Invoke-WebRequest https://github.com/Robby56962354/ichr/releases/download/v0.4.2/ichr-0.4.2-windows-x64.zip -OutFile ichr-0.4.2-windows-x64.zip
+Get-FileHash ichr-0.4.2-windows-x64.zip | Format-List Hash
+Expand-Archive ichr-0.4.2-windows-x64.zip $env:LOCALAPPDATA\Programs
 & $env:LOCALAPPDATA\Programs\Ichr\ichr.exe
 ```
 
@@ -71,10 +71,10 @@ Expand-Archive ichr-0.4.1-windows-x64.zip $env:LOCALAPPDATA\Programs
 
 ```sh
 cd ~/Downloads
-curl -fLO https://github.com/Robby56962354/ichr/releases/download/v0.4.1/ichr-0.4.1-linux-x64.tar.gz
-sha256sum ichr-0.4.1-linux-x64.tar.gz
-tar -xzf ichr-0.4.1-linux-x64.tar.gz
-cd ichr-0.4.1-linux-x64
+curl -fLO https://github.com/Robby56962354/ichr/releases/download/v0.4.2/ichr-0.4.2-linux-x64.tar.gz
+sha256sum ichr-0.4.2-linux-x64.tar.gz
+tar -xzf ichr-0.4.2-linux-x64.tar.gz
+cd ichr-0.4.2-linux-x64
 ./installieren.sh
 ```
 

@@ -2,7 +2,7 @@
 # Braucht Blood unter ~/.blood oder im PATH. build.sh lädt wgpu-native und prüft die Prüfsumme.
 # Liegt nicht im Hauptordner, weil makepkg dort pkg/ löschen würde.
 pkgname=ichr
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 pkgdesc="Editor für Blood mit Terminal, selbst in Blood geschrieben"
 arch=(x86_64)

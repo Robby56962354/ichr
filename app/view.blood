@@ -1055,7 +1055,7 @@ fn palette(s: State, p: Palette, w: f32, mut v: ui.View<Msg>) {
         .SaveAs => "Speichern unter, ausgehend von ${base_name(s.root)}", .Folder => "Ordner zum Öffnen"
         .OpenFile => "Datei öffnen", .Symbols => "Symbol in dieser Datei", .Project => "Im Projekt suchen"
         .NewFile => "Pfad der neuen Datei", .NewFolder => "Pfad des neuen Ordners", .Rename => "Neuer Pfad", .CopyFile => "Pfad der Kopie"
-        .Trash => "${s.shown(s.picked)} in den Papierkorb legen?", .About => "Ichr 0.4.1, ein Editor für Blood"
+        .Trash => "${s.shown(s.picked)} in den Papierkorb legen?", .About => "Ichr 0.4.2, ein Editor für Blood"
         .Close => "Diese Datei hat ungespeicherte Änderungen", .Quit => "Es gibt ungespeicherte Änderungen", .None => ""
         .Agents => "Befehl des externen Agenten", .Clash => "Ein anderes Programm hat diese Datei inzwischen geändert"
         .Recover => "Ungespeicherter Text gefunden${s.found_at}"
